@@ -725,4 +725,140 @@ class UdpIntercomTransportTest {
             }
         }
     }
+
+    @Test
+    fun clientAutoReconnectsAfterDisconnectTimeoutByRotatingSalt() {
+        val hostPort = freeUdpPort()
+        val clientPort = freeUdpPort()
+        val proxyPort = freeUdpPort()
+
+        val firstConnect = CountDownLatch(1)
+        val hostLost = CountDownLatch(1)
+        val clientLost = CountDownLatch(1)
+        val secondHostConnect = CountDownLatch(1)
+        val secondClientConnect = CountDownLatch(1)
+        val hostConnectCount = AtomicInteger(0)
+        val clientConnectCount = AtomicInteger(0)
+        val forwardEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
+        val proxyRunning = java.util.concurrent.atomic.AtomicBoolean(true)
+
+        // Minimal loopback UDP relay we can pause to simulate a range outage past disconnectTimeoutMs.
+        val proxySocket = DatagramSocket(proxyPort, loopback).apply { soTimeout = 30 }
+        val proxyThread = Thread {
+            val buf = ByteArray(HocoPacket.MAX_PACKET_SIZE)
+            val pkt = DatagramPacket(buf, buf.size)
+            while (proxyRunning.get()) {
+                try {
+                    pkt.length = buf.size
+                    proxySocket.receive(pkt)
+                    if (!forwardEnabled.get()) continue
+                    val targetPort = if (pkt.port == clientPort) hostPort else clientPort
+                    proxySocket.send(DatagramPacket(pkt.data, pkt.length, loopback, targetPort))
+                } catch (_: Throwable) {
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val host = UdpIntercomTransport(
+            isHost = true, network = null, initialPeerAddress = null,
+            roomSecret = roomSecret, roomSalt = roomSalt, pbkdf2Iterations = 1_000,
+            localPort = hostPort, remotePort = proxyPort,
+            helloIntervalMs = 35, heartbeatIntervalMs = 50, disconnectTimeoutMs = 200,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = {
+                if (hostConnectCount.incrementAndGet() == 1) firstConnect.countDown()
+                else secondHostConnect.countDown()
+            },
+            onConnectionLost = { hostLost.countDown() },
+            onPeerLeft = {}, onPeerTalkingChanged = { _, _ -> },
+            onAudioPacket = { _, _, _, _, _ -> }, onFatalError = {}
+        )
+
+        val client = UdpIntercomTransport(
+            isHost = false, network = null, initialPeerAddress = loopback,
+            roomSecret = roomSecret, roomSalt = roomSalt, pbkdf2Iterations = 1_000,
+            localPort = clientPort, remotePort = proxyPort,
+            helloIntervalMs = 35, heartbeatIntervalMs = 50, disconnectTimeoutMs = 200,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = {
+                if (clientConnectCount.incrementAndGet() >= 2) secondClientConnect.countDown()
+            },
+            onConnectionLost = { clientLost.countDown() },
+            onPeerLeft = {}, onPeerTalkingChanged = { _, _ -> },
+            onAudioPacket = { _, _, _, _, _ -> }, onFatalError = {}
+        )
+
+        try {
+            host.start()
+            client.start()
+            assertTrue("Initial connection should succeed", waitFor(firstConnect))
+
+            // Cut link past disconnectTimeoutMs so both sides time out.
+            forwardEnabled.set(false)
+            assertTrue("Host should detect timeout", waitFor(hostLost, 2_000))
+            assertTrue("Client should detect timeout", waitFor(clientLost, 2_000))
+
+            // Restore link: client must rotate its salt and automatically reconnect to the same host.
+            forwardEnabled.set(true)
+            assertTrue("Host should accept auto-reconnected client", waitFor(secondHostConnect, 2_500))
+            assertTrue("Client should automatically reconnect", waitFor(secondClientConnect, 2_500))
+        } finally {
+            proxyRunning.set(false)
+            proxySocket.close()
+            client.stop()
+            host.stop()
+            proxyThread.join(300)
+        }
+    }
+
+    @Test
+    fun chatDeliveryFailedFiresWhenHostDropsChatAcks() {
+        val hostPort = freeUdpPort()
+        val clientPort = freeUdpPort()
+        val clientConnected = CountDownLatch(1)
+        val deliveryFailed = CountDownLatch(1)
+        val failedMsgId = AtomicReference<Long?>(null)
+
+        val client = UdpIntercomTransport(
+            isHost = false, network = null, initialPeerAddress = loopback,
+            roomSecret = roomSecret, roomSalt = roomSalt, pbkdf2Iterations = 1_000,
+            localPort = clientPort, remotePort = hostPort,
+            helloIntervalMs = 30, heartbeatIntervalMs = 50, disconnectTimeoutMs = 600,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = { clientConnected.countDown() },
+            onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> }, onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {},
+            onChatDeliveryFailed = { id ->
+                failedMsgId.set(id)
+                deliveryFailed.countDown()
+            }
+        )
+
+        val cipher = SessionCipher(HocoCrypto.deriveRoomKey(roomSecret, roomSalt, iterations = 1_000))
+        val scratch = ByteArray(HocoPacket.MAX_PLAINTEXT_SIZE)
+        val hostSalt = HocoCrypto.generateSessionSalt()
+
+        DatagramSocket(hostPort, loopback).use { fakeHost ->
+            try {
+                client.start()
+                Thread.sleep(80)
+                val ackPay = HocoPacket.encodeHelloAckPayload(1, "Room", "Host", scratch)
+                val ackBuf = ByteArray(HocoPacket.MAX_PACKET_SIZE)
+                val ackLen = HocoPacket.encodeEncrypted(
+                    cipher, PacketType.HELLO_ACK, HocoPacket.DIRECTION_HOST_TO_CLIENT,
+                    hostSalt, 1L, senderId = 1, payload = scratch, payloadLength = ackPay, outBuffer = ackBuf
+                )
+                fakeHost.send(DatagramPacket(ackBuf, ackLen, loopback, clientPort))
+                assertTrue("Client should connect", waitFor(clientConnected))
+
+                // Send chat; fakeHost never replies with CHAT_ACK and eventually times out.
+                client.sendChatMessage(4242L, "hello?")
+                assertTrue("Client should report chat delivery failure", waitFor(deliveryFailed, 3_000))
+                assertEquals(4242L, failedMsgId.get())
+            } finally {
+                client.stop()
+            }
+        }
+    }
 }

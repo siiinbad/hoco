@@ -51,7 +51,8 @@ data class ChatMessage(
     val senderName: String,
     val text: String,
     val timestampMs: Long,
-    val isLocal: Boolean
+    val isLocal: Boolean,
+    val deliveryFailed: Boolean = false
 )
 
 data class IntercomUiState(
@@ -65,6 +66,7 @@ data class IntercomUiState(
     val messages: List<ChatMessage> = emptyList(),
     val savedRooms: Map<String, List<ChatMessage>> = emptyMap(),
     val noiseSuppressionEnabled: Boolean = true,
+    val volumeKeyPttEnabled: Boolean = false,
     val isLocalTalking: Boolean = false,
     val isPeerTalking: Boolean = false,
     val localLevel: Float = 0f,

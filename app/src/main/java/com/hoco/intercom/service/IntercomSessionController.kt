@@ -47,6 +47,7 @@ object IntercomSessionController {
     private var transport: UdpIntercomTransport? = null
     private var lastStoppedTransport: UdpIntercomTransport? = null
     private var beepPlayedForCurrentDrop = false
+    private var lastRetryAction: ((Context) -> Unit)? = null
 
     fun ensureInitialized(context: Context) {
         val ctx = context.applicationContext
@@ -60,13 +61,17 @@ object IntercomSessionController {
                 onEncodedFrame = { pcm -> transport?.sendAudioFrame(pcm) },
                 onLocalLevel = { lvl -> _state.update { it.copy(localLevel = lvl) } },
                 onPeerLevel = { lvl -> _state.update { it.copy(peerLevel = lvl) } },
-                onRouteChanged = { route -> _state.update { it.copy(audioRoute = route) } }
+                onRouteChanged = { route -> _state.update { it.copy(audioRoute = route) } },
+                onAudioError = { msg -> handleAudioError(msg) }
             )
             _state.update {
                 it.copy(
                     audioRoute = audioEngine!!.currentRoute(),
-                    savedRooms = store.groupedByRoom()
+                    volumeKeyPttEnabled = store.getVolumeKeyPttEnabled()
                 )
+            }
+            store.loadGroupedAsync { grouped ->
+                _state.update { it.copy(savedRooms = grouped) }
             }
         }
     }
@@ -79,6 +84,17 @@ object IntercomSessionController {
     fun setDisplayName(context: Context, name: String) {
         ensureInitialized(context)
         localStore?.setDisplayName(name)
+    }
+
+    fun setVolumeKeyPttEnabled(context: Context, enabled: Boolean) {
+        ensureInitialized(context)
+        localStore?.setVolumeKeyPttEnabled(enabled)
+        _state.update { it.copy(volumeKeyPttEnabled = enabled) }
+    }
+
+    fun retryLastSession(context: Context) {
+        ensureInitialized(context)
+        lastRetryAction?.invoke(context)
     }
 
     fun clearRoomMessages(context: Context, roomKey: String) {
@@ -97,6 +113,7 @@ object IntercomSessionController {
         val cleanText = text.trim()
         if (cleanText.isEmpty()) return
         val current = _state.value
+        if (!canSendChat(current.phase)) return
         val activeTransport = transport ?: return
         val roomKey = current.roomKey.ifEmpty { normalizeRoomKey(current.roomName.ifEmpty { "room" }) }
         val senderName = localStore?.getDisplayName() ?: "Me"
@@ -124,11 +141,11 @@ object IntercomSessionController {
     fun startSharedWifiHost(
         context: Context,
         displayName: String,
-        roomName: String,
-        passphrase: String
+        roomName: String
     ) {
         ensureInitialized(context)
         sessionGen.incrementAndGet()
+        lastRetryAction = { ctx -> startSharedWifiHost(ctx, displayName, roomName) }
         val cleanName = displayName.trim().ifEmpty { localStore?.getDisplayName() ?: "Host" }
         localStore?.setDisplayName(cleanName)
 
@@ -137,15 +154,11 @@ object IntercomSessionController {
             setErrorState(SessionRole.HOST, "Invalid room name", "Enter a room name (up to ${HotspotController.MAX_SSID_BYTES} characters).")
             return
         }
-        val cleanPass = HotspotController.validatePassphrase(passphrase)
-        if (cleanPass == null) {
-            setErrorState(SessionRole.HOST, "Invalid password", "Password must be 8–63 standard keyboard characters.")
-            return
-        }
 
         val lanInfo = hotspotController?.findCurrentWifiLanInfo()
         if (lanInfo == null) {
             stopSessionInternal(resetToIdle = false)
+            IntercomService.requestStop(context)
             setErrorState(
                 SessionRole.HOST,
                 "Wi-Fi required",
@@ -156,7 +169,7 @@ object IntercomSessionController {
 
         stopSessionInternal(resetToIdle = false)
         hotspotController?.acquireMulticastLock()
-        val roomCode = HocoCrypto.generateRoomPin()
+        val roomCode = HocoCrypto.generateRoomCode()
         val peerId = UdpIntercomTransport.HOST_DEFAULT_PEER_ID
         val roomKey = normalizeRoomKey(cleanRoom)
         val history = localStore?.groupedByRoom()?.get(roomKey).orEmpty()
@@ -170,14 +183,14 @@ object IntercomSessionController {
                 localPeerId = peerId,
                 credentials = HotspotCredentials(
                     ssid = cleanRoom,
-                    passphrase = cleanPass,
+                    passphrase = "",
                     roomCode = roomCode,
                     hostIp = lanInfo.localIp,
                     isSharedWifi = true,
                     isManualHotspot = false
                 ),
                 messages = history,
-                statusMessage = "Share the 6-digit code with anyone on this Wi-Fi",
+                statusMessage = "Share the room code with anyone on this Wi-Fi",
                 errorMessage = null,
                 canFallbackToManualHotspot = false
             )
@@ -187,10 +200,8 @@ object IntercomSessionController {
             isHost = true,
             network = lanInfo.network,
             discoveryTargets = emptyList(),
-            roomSecret = cleanPass,
-            roomSalt = cleanRoom,
-            alternateSecret = roomCode,
-            alternateSalt = MANUAL_ROOM_SALT,
+            roomSecret = roomCode,
+            roomSalt = MANUAL_ROOM_SALT,
             localPeerId = peerId,
             localDisplayName = cleanName,
             roomName = cleanRoom
@@ -200,6 +211,7 @@ object IntercomSessionController {
     fun startHost(context: Context, displayName: String, roomName: String, passphrase: String) {
         ensureInitialized(context)
         sessionGen.incrementAndGet()
+        lastRetryAction = { ctx -> startHost(ctx, displayName, roomName, passphrase) }
         val cleanName = displayName.trim().ifEmpty { localStore?.getDisplayName() ?: "Host" }
         localStore?.setDisplayName(cleanName)
 
@@ -215,7 +227,6 @@ object IntercomSessionController {
         }
 
         stopSessionInternal(resetToIdle = false)
-        val roomCode = HocoCrypto.generateRoomPin()
         val peerId = UdpIntercomTransport.HOST_DEFAULT_PEER_ID
 
         _state.update {
@@ -236,14 +247,15 @@ object IntercomSessionController {
             onStarted = { creds ->
                 val roomKey = normalizeRoomKey(creds.ssid)
                 val history = localStore?.groupedByRoom()?.get(roomKey).orEmpty()
+                val bindAddr = hotspotController?.findP2pGroupOwnerAddress()
                 _state.update {
                     it.copy(
                         phase = ConnectionPhase.WAITING_FOR_PEER,
                         roomName = creds.ssid,
                         roomKey = roomKey,
-                        credentials = creds.copy(roomCode = roomCode),
+                        credentials = creds,
                         messages = history,
-                        statusMessage = "Share the room details or 6-digit code with your partners",
+                        statusMessage = "Share the room name and password with your partners",
                         errorMessage = null,
                         canFallbackToManualHotspot = false
                     )
@@ -251,11 +263,10 @@ object IntercomSessionController {
                 startTransportAndAudio(
                     isHost = true,
                     network = null,
+                    bindAddress = bindAddr,
                     discoveryTargets = emptyList(),
                     roomSecret = creds.passphrase,
                     roomSalt = creds.ssid,
-                    alternateSecret = roomCode,
-                    alternateSalt = MANUAL_ROOM_SALT,
                     localPeerId = peerId,
                     localDisplayName = cleanName,
                     roomName = creds.ssid
@@ -263,7 +274,7 @@ object IntercomSessionController {
             },
             onStopped = {
                 if (_state.value.role == SessionRole.HOST && _state.value.phase != ConnectionPhase.IDLE) {
-                    handleConnectionLost("Your phone turned off the hotspot.")
+                    handleConnectionLost("Your phone turned off the hotspot.", terminal = true)
                 }
             },
             onFailed = { reason ->
@@ -282,11 +293,12 @@ object IntercomSessionController {
     fun startManualHost(context: Context, displayName: String) {
         ensureInitialized(context)
         sessionGen.incrementAndGet()
+        lastRetryAction = { ctx -> startManualHost(ctx, displayName) }
         val cleanName = displayName.trim().ifEmpty { localStore?.getDisplayName() ?: "Host" }
         localStore?.setDisplayName(cleanName)
         stopSessionInternal(resetToIdle = false)
 
-        val pin = HocoCrypto.generateRoomPin()
+        val code = HocoCrypto.generateRoomCode()
         val peerId = UdpIntercomTransport.HOST_DEFAULT_PEER_ID
         val roomLabel = "Hotspot Room"
         val roomKey = normalizeRoomKey(roomLabel)
@@ -302,7 +314,7 @@ object IntercomSessionController {
                 credentials = HotspotCredentials(
                     ssid = "Your phone's hotspot",
                     passphrase = "",
-                    roomCode = pin,
+                    roomCode = code,
                     isManualHotspot = true
                 ),
                 messages = history,
@@ -315,7 +327,7 @@ object IntercomSessionController {
             isHost = true,
             network = null,
             discoveryTargets = emptyList(),
-            roomSecret = pin,
+            roomSecret = code,
             roomSalt = MANUAL_ROOM_SALT,
             localPeerId = peerId,
             localDisplayName = cleanName,
@@ -326,23 +338,29 @@ object IntercomSessionController {
     fun joinSharedWifi(
         context: Context,
         displayName: String,
-        roomPin: String,
+        roomCodeInput: String,
         hostIpInput: String = ""
     ) {
         ensureInitialized(context)
         sessionGen.incrementAndGet()
+        lastRetryAction = { ctx -> joinSharedWifi(ctx, displayName, roomCodeInput, hostIpInput) }
         val cleanName = displayName.trim().ifEmpty { localStore?.getDisplayName() ?: "Member" }
         localStore?.setDisplayName(cleanName)
 
-        val cleanPin = roomPin.filter { it.isDigit() }
-        if (cleanPin.length != HocoCrypto.PIN_LENGTH) {
-            setErrorState(SessionRole.JOIN, "Room code needed", "Enter the 6-digit room code shown on the host phone.")
+        val cleanCode = HocoCrypto.normalizeRoomCode(roomCodeInput)
+        if (cleanCode == null) {
+            setErrorState(
+                SessionRole.JOIN,
+                "Room code needed",
+                "Enter the 10-character room code shown on the host phone."
+            )
             return
         }
 
         val lanInfo = hotspotController?.findCurrentWifiLanInfo()
         if (lanInfo == null) {
             stopSessionInternal(resetToIdle = false)
+            IntercomService.requestStop(context)
             setErrorState(
                 SessionRole.JOIN,
                 "Not connected to Wi-Fi",
@@ -376,8 +394,8 @@ object IntercomSessionController {
         }
 
         stopSessionInternal(resetToIdle = false)
-        val peerId = HocoCrypto.generateSessionSalt()
-        val roomKey = normalizeRoomKey("wifi-$cleanPin")
+        val peerId = HocoCrypto.generatePeerId()
+        val roomKey = normalizeRoomKey("wifi-$cleanCode")
         val history = localStore?.groupedByRoom()?.get(roomKey).orEmpty()
 
         _state.update {
@@ -390,7 +408,7 @@ object IntercomSessionController {
                 credentials = HotspotCredentials(
                     ssid = "Same Wi-Fi",
                     passphrase = "",
-                    roomCode = cleanPin,
+                    roomCode = cleanCode,
                     hostIp = trimmedIp,
                     isSharedWifi = true,
                     isManualHotspot = true
@@ -406,7 +424,7 @@ object IntercomSessionController {
             isHost = false,
             network = lanInfo.network,
             discoveryTargets = targets,
-            roomSecret = cleanPin,
+            roomSecret = cleanCode,
             roomSalt = MANUAL_ROOM_SALT,
             localPeerId = peerId,
             localDisplayName = cleanName,
@@ -414,9 +432,93 @@ object IntercomSessionController {
         )
     }
 
+    /**
+     * Direct-over-current-Wi-Fi join for Private Hotspot rooms (e.g. Android 8-9 or after joining
+     * the host's Wi-Fi Direct SSID manually in system Wi-Fi Settings).
+     */
+    fun joinDirectHotspot(
+        context: Context,
+        displayName: String,
+        ssid: String,
+        passphrase: String,
+        hostIpInput: String = ""
+    ) {
+        ensureInitialized(context)
+        sessionGen.incrementAndGet()
+        lastRetryAction = { ctx -> joinDirectHotspot(ctx, displayName, ssid, passphrase, hostIpInput) }
+        val cleanName = displayName.trim().ifEmpty { localStore?.getDisplayName() ?: "Member" }
+        localStore?.setDisplayName(cleanName)
+
+        val cleanSsid = HotspotController.validateSsid(ssid)
+        val cleanPass = HotspotController.validatePassphrase(passphrase)
+        if (cleanSsid == null || cleanPass == null) {
+            setErrorState(SessionRole.JOIN, "Couldn't join room", "Enter the host's room name and 8–63 character password.")
+            return
+        }
+
+        val lanInfo = hotspotController?.findCurrentWifiLanInfo()
+        if (lanInfo == null) {
+            stopSessionInternal(resetToIdle = false)
+            IntercomService.requestStop(context)
+            setErrorState(SessionRole.JOIN, "Not connected to Wi-Fi", "Join \"$cleanSsid\" in Wi-Fi Settings first, then try again.")
+            return
+        }
+
+        val trimmedIp = hostIpInput.trim()
+        val targets: List<InetAddress> = if (trimmedIp.isNotEmpty()) {
+            val parsed = parseIpv4Literal(trimmedIp)
+            if (parsed == null) {
+                setErrorState(SessionRole.JOIN, "Invalid Host IP", "Enter a valid IPv4 address like 192.168.49.1, or leave it blank.")
+                return
+            }
+            listOf(parsed)
+        } else {
+            buildList {
+                lanInfo.gatewayAddress?.let { add(it) }
+                lanInfo.broadcastAddress?.let { add(it) }
+            }.distinct()
+        }
+        if (targets.isEmpty()) {
+            setErrorState(SessionRole.JOIN, "Can't find host", "Enter the Host IP shown on the host phone and try again.")
+            return
+        }
+
+        stopSessionInternal(resetToIdle = false)
+        val peerId = HocoCrypto.generatePeerId()
+        val roomKey = normalizeRoomKey(cleanSsid)
+        val history = localStore?.groupedByRoom()?.get(roomKey).orEmpty()
+
+        _state.update {
+            it.copy(
+                role = SessionRole.JOIN,
+                phase = ConnectionPhase.CONNECTING,
+                roomName = cleanSsid,
+                roomKey = roomKey,
+                localPeerId = peerId,
+                credentials = HotspotCredentials(cleanSsid, cleanPass, hostIp = trimmedIp, isManualHotspot = false),
+                messages = history,
+                statusMessage = "Linking encrypted voice on $cleanSsid…",
+                errorMessage = null,
+                canFallbackToManualHotspot = false
+            )
+        }
+
+        startTransportAndAudio(
+            isHost = false,
+            network = lanInfo.network,
+            discoveryTargets = targets,
+            roomSecret = cleanPass,
+            roomSalt = cleanSsid,
+            localPeerId = peerId,
+            localDisplayName = cleanName,
+            roomName = cleanSsid
+        )
+    }
+
     fun joinHotspot(context: Context, displayName: String, ssid: String, passphrase: String) {
         ensureInitialized(context)
         sessionGen.incrementAndGet()
+        lastRetryAction = { ctx -> joinHotspot(ctx, displayName, ssid, passphrase) }
         val cleanName = displayName.trim().ifEmpty { localStore?.getDisplayName() ?: "Member" }
         localStore?.setDisplayName(cleanName)
 
@@ -432,7 +534,7 @@ object IntercomSessionController {
         }
 
         stopSessionInternal(resetToIdle = false)
-        val peerId = HocoCrypto.generateSessionSalt()
+        val peerId = HocoCrypto.generatePeerId()
         val roomKey = normalizeRoomKey(cleanSsid)
         val history = localStore?.groupedByRoom()?.get(roomKey).orEmpty()
 
@@ -474,7 +576,7 @@ object IntercomSessionController {
                 )
             },
             onLost = {
-                handleConnectionLost("Lost connection to the host hotspot.")
+                handleConnectionLost("Lost connection to the host hotspot.", terminal = true)
             },
             onFailed = { reason ->
                 _state.update {
@@ -522,6 +624,20 @@ object IntercomSessionController {
     internal fun shouldHandleServiceDestroy(destroyedGen: Long, currentGen: Long): Boolean =
         destroyedGen == 0L || destroyedGen == currentGen
 
+    internal fun canSendChat(phase: ConnectionPhase): Boolean =
+        phase == ConnectionPhase.CONNECTED
+
+    fun handleServiceStartFailed(message: String) {
+        stopSessionInternal(resetToIdle = false)
+        _state.update {
+            it.copy(
+                phase = ConnectionPhase.ERROR,
+                statusMessage = "Couldn't start background service",
+                errorMessage = message
+            )
+        }
+    }
+
     fun handleServiceDestroyed(destroyedGen: Long) {
         if (!shouldHandleServiceDestroy(destroyedGen, sessionGen.get())) return
         val preserveError = _state.value.phase == ConnectionPhase.ERROR
@@ -531,6 +647,7 @@ object IntercomSessionController {
     private fun startTransportAndAudio(
         isHost: Boolean,
         network: Network?,
+        bindAddress: InetAddress? = null,
         discoveryTargets: List<InetAddress>,
         roomSecret: String,
         roomSalt: String,
@@ -562,6 +679,7 @@ object IntercomSessionController {
             roomSalt = roomSalt,
             alternateRoomSecret = alternateSecret,
             alternateRoomSalt = alternateSalt,
+            bindAddress = bindAddress,
             localPeerId = localPeerId,
             localDisplayName = localDisplayName,
             roomName = roomName,
@@ -585,7 +703,8 @@ object IntercomSessionController {
                 if (isHost) {
                     handleHostEmpty("Partner dropped — waiting for others to join")
                 } else {
-                    handleConnectionLost("Host went out of range.")
+                    // Keep UDP transport alive so rotated-salt auto-reconnect recovers brief drops.
+                    handleConnectionLost("Host went out of range. Trying to reconnect…", terminal = false)
                 }
             },
             onPeerLeft = {
@@ -593,7 +712,7 @@ object IntercomSessionController {
                 if (isHost) {
                     handleHostEmpty("Partner left — waiting for others to join")
                 } else {
-                    handleConnectionLost("The host closed the room.")
+                    handleConnectionLost("The host closed the room.", terminal = true)
                 }
             },
             onPeerTalkingChanged = { peerId, talking ->
@@ -603,8 +722,8 @@ object IntercomSessionController {
                         activeRemoteSpeakers.clear()
                         audioEngine?.resetAllPeerPlayback()
                     } else {
+                        // Let the 80 ms jitter buffer drain naturally so the final syllable isn't clipped.
                         activeRemoteSpeakers.remove(peerId)
-                        audioEngine?.resetPeerPlayback(peerId)
                     }
                 } else {
                     activeRemoteSpeakers.add(peerId)
@@ -668,8 +787,19 @@ object IntercomSessionController {
                     }
                 }
             },
+            onChatDeliveryFailed = { msgId ->
+                if (transport !== self) return@UdpIntercomTransport
+                _state.update { current ->
+                    current.copy(
+                        messages = current.messages.map { m ->
+                            if (m.id == msgId) m.copy(deliveryFailed = true) else m
+                        }
+                    )
+                }
+            },
             onFatalError = { message ->
                 if (transport !== self) return@UdpIntercomTransport
+                stopSessionInternal(resetToIdle = false)
                 _state.update {
                     it.copy(
                         phase = ConnectionPhase.ERROR,
@@ -686,7 +816,7 @@ object IntercomSessionController {
                     it.copy(
                         phase = ConnectionPhase.ERROR,
                         statusMessage = "Couldn't reach host",
-                        errorMessage = "No response from the host. Check the 6-digit code, confirm same Wi-Fi, or enter the Host IP shown on their screen."
+                        errorMessage = "No response from the host. Check the room code, confirm same Wi-Fi, or enter the Host IP shown on their screen."
                     )
                 }
                 IntercomService.requestStop(ctx)
@@ -695,6 +825,21 @@ object IntercomSessionController {
         self = newTransport
         transport = newTransport
         newTransport.start()
+    }
+
+    private fun handleAudioError(message: String) {
+        val ctx = appContext
+        stopSessionInternal(resetToIdle = false)
+        _state.update {
+            it.copy(
+                phase = ConnectionPhase.ERROR,
+                statusMessage = "Audio error",
+                errorMessage = message
+            )
+        }
+        if (ctx != null) {
+            IntercomService.requestStop(ctx)
+        }
     }
 
     private fun handleHostEmpty(message: String) {
@@ -716,13 +861,17 @@ object IntercomSessionController {
         updateNotification("Waiting for partners")
     }
 
-    private fun handleConnectionLost(message: String) {
+    private fun handleConnectionLost(message: String, terminal: Boolean) {
         activeRemoteSpeakers.clear()
         audioEngine?.setTalking(false)
         audioEngine?.resetAllPeerPlayback()
         if (!beepPlayedForCurrentDrop) {
             beepPlayedForCurrentDrop = true
             audioEngine?.playDisconnectBeep()
+        }
+        if (terminal) {
+            stopSessionInternal(resetToIdle = false)
+            appContext?.let { IntercomService.requestStop(it) }
         }
         _state.update {
             it.copy(
@@ -731,11 +880,13 @@ object IntercomSessionController {
                 isPeerTalking = false,
                 localLevel = 0f,
                 peerLevel = 0f,
-                statusMessage = "Connection lost",
+                statusMessage = if (terminal) "Connection lost" else "Reconnecting…",
                 errorMessage = message
             )
         }
-        updateNotification("Connection lost")
+        if (!terminal) {
+            updateNotification("Reconnecting…")
+        }
     }
 
     private fun stopSessionInternal(resetToIdle: Boolean) {
@@ -753,10 +904,12 @@ object IntercomSessionController {
         if (resetToIdle) {
             val route = audioEngine?.currentRoute() ?: _state.value.audioRoute
             val nsEnabled = _state.value.noiseSuppressionEnabled
+            val volPtt = _state.value.volumeKeyPttEnabled
             val grouped = localStore?.groupedByRoom().orEmpty()
             _state.value = IntercomUiState(
                 audioRoute = route,
                 noiseSuppressionEnabled = nsEnabled,
+                volumeKeyPttEnabled = volPtt,
                 savedRooms = grouped
             )
         }

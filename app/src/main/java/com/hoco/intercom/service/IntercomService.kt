@@ -8,8 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -19,6 +21,8 @@ import com.hoco.intercom.R
 class IntercomService : Service() {
 
     private var boundSessionGen: Long = 0L
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -42,7 +46,14 @@ class IntercomService : Service() {
                 if (intent != null && intent.hasExtra(EXTRA_SESSION_GEN)) {
                     boundSessionGen = intent.getLongExtra(EXTRA_SESSION_GEN, boundSessionGen)
                 }
-                promoteToForeground("Room active")
+                if (!promoteToForeground("Room active")) {
+                    IntercomSessionController.handleServiceStartFailed(
+                        "Allow Microphone permission in phone Settings to keep the room active."
+                    )
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                acquireScreenOffLocks()
                 if (pendingStop) {
                     pendingStop = false
                     stopSelf()
@@ -55,6 +66,7 @@ class IntercomService : Service() {
 
     override fun onDestroy() {
         val destroyedGen = boundSessionGen
+        releaseScreenOffLocks()
         isForegroundActive = false
         pendingStop = false
         startRequested = false
@@ -62,7 +74,7 @@ class IntercomService : Service() {
         super.onDestroy()
     }
 
-    private fun promoteToForeground(statusText: String) {
+    private fun promoteToForeground(statusText: String): Boolean {
         ensureChannel(this)
         val notification = buildNotification(this, statusText)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -71,8 +83,65 @@ class IntercomService : Service() {
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-        isForegroundActive = true
+        return try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            isForegroundActive = true
+            true
+        } catch (_: SecurityException) {
+            isForegroundActive = false
+            false
+        } catch (_: Throwable) {
+            isForegroundActive = false
+            false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireScreenOffLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "hoco:room-wakelock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(MAX_LOCK_DURATION_MS)
+            }
+        } catch (_: Throwable) {
+            // Best-effort CPU wake lock.
+        }
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "hoco:room-wifilock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Throwable) {
+            // Best-effort low-latency Wi-Fi lock.
+        }
+    }
+
+    private fun releaseScreenOffLocks() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wakeLock = null
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        }
+        wifiLock = null
     }
 
     companion object {
@@ -82,6 +151,7 @@ class IntercomService : Service() {
         const val EXTRA_SESSION_GEN = "com.hoco.intercom.extra.SESSION_GEN"
         private const val CHANNEL_ID = "hoco_session"
         private const val NOTIFICATION_ID = 1001
+        private const val MAX_LOCK_DURATION_MS = 12L * 60L * 60L * 1000L // 12h safety cap
 
         @Volatile
         private var isForegroundActive = false

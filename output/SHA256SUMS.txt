@@ -1,1 +1,0 @@
-0feb52f27e9b39dfbaeeca625109be40f93dd6bad8b48218b3ee6c8b2a669555  output/hoco-0.1.0-debug.apk

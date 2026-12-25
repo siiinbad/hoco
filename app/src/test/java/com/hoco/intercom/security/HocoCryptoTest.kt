@@ -80,20 +80,48 @@ class HocoCryptoTest {
         assertTrue(window.canAccept(500L))
         assertTrue(window.canAccept(6L))
 
-        // Once 500 is authenticated, old counters fall outside the 64-packet window.
+        // Once 500 is authenticated, old counters fall outside the 256-packet window.
         window.markAccepted(500L)
+        assertFalse(window.canAccept(500L - ReplayWindow.WINDOW_SIZE))
+        assertTrue(window.canAccept(500L - ReplayWindow.WINDOW_SIZE + 1L))
+
+        // Cross-word boundary checks (64, 128, 192, 255).
+        window.markAccepted(436L)
         assertFalse(window.canAccept(436L))
-        assertTrue(window.canAccept(437L))
+        assertTrue(window.canAccept(372L))
+        window.markAccepted(372L)
+        assertFalse(window.canAccept(372L))
+        window.markAccepted(564L) // shifts across full 64-bit word boundary
+        assertFalse(window.canAccept(500L))
+        assertFalse(window.canAccept(436L))
+        assertFalse(window.canAccept(372L))
+        assertTrue(window.canAccept(309L))
+        assertFalse(window.canAccept(308L))
     }
 
     @Test
-    fun generateRoomPinReturnsSixDigitsAndVaries() {
-        val pins = (0 until 20).map { HocoCrypto.generateRoomPin() }
-        pins.forEach { pin ->
-            assertEquals(6, pin.length)
-            assertTrue(pin.all { it.isDigit() })
+    fun generateRoomCodeFormatsNormalizesAndVaries() {
+        val codes = (0 until 20).map { HocoCrypto.generateRoomCode() }
+        codes.forEach { code ->
+            assertEquals(HocoCrypto.ROOM_CODE_LENGTH, code.length)
+            assertEquals(code, HocoCrypto.normalizeRoomCode(code))
+            val formatted = HocoCrypto.formatRoomCode(code)
+            assertEquals(11, formatted.length)
+            assertEquals('-', formatted[5])
+            assertEquals(code, HocoCrypto.normalizeRoomCode(formatted.uppercase()))
         }
-        assertNotEquals(1, pins.toSet().size)
+        assertNotEquals(1, codes.toSet().size)
+        assertEquals(null, HocoCrypto.normalizeRoomCode("short"))
+        assertEquals(null, HocoCrypto.normalizeRoomCode("0123456789")) // '0' and '1' excluded from alphabet
+    }
+
+    @Test
+    fun generatePeerIdNeverReturnsHostDefaultId() {
+        repeat(200) {
+            val id = HocoCrypto.generatePeerId()
+            assertTrue("Peer id $id must be >= 2", id >= 2)
+            assertTrue("Peer id $id must be <= MAX_SESSION_SALT", id <= HocoCrypto.MAX_SESSION_SALT)
+        }
     }
 
     @Test
