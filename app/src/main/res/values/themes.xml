@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.Hoco" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/hoco_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <color name="hoco_bg">#0E1219</color>
+</resources>

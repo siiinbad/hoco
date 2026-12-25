@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">hoco</string>
+    <string name="notification_channel_name">Active voice room</string>
+    <string name="notification_channel_desc">Keeps your nearby hoco voice room connected while the screen is off.</string>
+</resources>

@@ -1,0 +1,7 @@
+file '/home/masterthebaiter/Desktop/projects/hoco/output/howto-video/scene1.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/howto-video/scene2.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/howto-video/scene3.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/howto-video/scene4.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/howto-video/scene5.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/howto-video/scene6.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/howto-video/scene7.mp4'

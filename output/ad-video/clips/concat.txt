@@ -1,0 +1,5 @@
+file '/home/masterthebaiter/Desktop/projects/hoco/output/ad-video/clips/clip1-too-loud.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/ad-video/clips/clip2-earphones.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/ad-video/clips/clip3-connect.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/ad-video/clips/clip4-calm-talk.mp4'
+file '/home/masterthebaiter/Desktop/projects/hoco/output/ad-video/clips/clip5-endcard.mp4'
