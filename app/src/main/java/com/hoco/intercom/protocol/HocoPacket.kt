@@ -371,8 +371,8 @@ object HocoPacket {
 
     fun encodeRosterPayload(entries: List<RosterEntry>, out: ByteArray): Int {
         val capped = entries.take(32)
-        var pos = 0
-        out[pos++] = capped.size.toByte()
+        var pos = 1
+        var written = 0
         for (entry in capped) {
             val nameBytes = truncateUtf8(entry.name, MAX_NAME_BYTES)
             if (pos + 6 + nameBytes.size > out.size) break
@@ -380,7 +380,9 @@ object HocoPacket {
             out[pos++] = if (entry.isTalking) 1 else 0
             out[pos++] = nameBytes.size.toByte()
             System.arraycopy(nameBytes, 0, out, pos, nameBytes.size); pos += nameBytes.size
+            written++
         }
+        out[0] = written.toByte()
         return pos
     }
 
@@ -409,6 +411,11 @@ object HocoPacket {
         if (full.size <= maxBytes) return full
         var end = trimmed.length
         while (end > 0) {
+            // Never split a UTF-16 surrogate pair (e.g., emoji).
+            if (Character.isHighSurrogate(trimmed[end - 1])) {
+                end--
+                continue
+            }
             val bytes = trimmed.substring(0, end).toByteArray(Charsets.UTF_8)
             if (bytes.size <= maxBytes) return bytes
             end--

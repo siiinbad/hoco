@@ -8,15 +8,6 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Seam for in-place 10 ms PCM frame processing.
- * Allows plugging in RNNoise (JNI) in a later phase without touching audio/net layers.
- */
-interface AudioFrameProcessor {
-    fun process(samples: ShortArray, count: Int)
-    fun reset() {}
-}
-
-/**
  * Voice DSP chain tuned for native 48 kHz / 10 ms speech (bypassed for bit-exact raw mode):
  * 1. 2nd-order Butterworth high-pass biquad (~100 Hz, -12 dB/oct) strips rumble and wind.
  * 2. Gentle high-shelf vocal presence boost (~+2.5 dB above 2.5 kHz) sharpens consonants.
@@ -32,7 +23,7 @@ class BasicVoiceFilter(
     private val gateFloor: Float = 0.10f,
     private val targetSpeechRms: Float = 0.18f,
     private val limiterThreshold: Float = 26_000f
-) : AudioFrameProcessor {
+) {
 
     // High-pass biquad coefficients & state (Direct Form I).
     private val hpB0: Float
@@ -90,7 +81,7 @@ class BasicVoiceFilter(
         hsA2 = (((amp + 1.0) - (amp - 1.0) * hsCos - twoSqrtAAlpha) / hsA0).toFloat()
     }
 
-    override fun process(samples: ShortArray, count: Int) {
+    fun process(samples: ShortArray, count: Int) {
         val limit = minOf(count, samples.size)
         if (limit <= 0) return
         if (eqScratch.size < limit) {
@@ -151,7 +142,7 @@ class BasicVoiceFilter(
         }
     }
 
-    override fun reset() {
+    fun reset() {
         hpX1 = 0f
         hpX2 = 0f
         hpY1 = 0f

@@ -18,14 +18,34 @@ object HocoCrypto {
     const val GCM_TAG_BITS = 128
     const val GCM_TAG_BYTES = 16
     const val DEFAULT_PBKDF2_ITERATIONS = 100_000
-    const val PIN_LENGTH = 6
+    const val ROOM_CODE_LENGTH = 10
     const val MAX_SESSION_SALT = 0xFFFFFF
 
     private val secureRandom = SecureRandom()
 
-    fun generateRoomPin(): String {
-        val code = secureRandom.nextInt(1_000_000)
-        return code.toString().padStart(PIN_LENGTH, '0')
+    /** Generates an unambiguous 10-char room code (~49.5 bits entropy, resists offline table attacks). */
+    fun generateRoomCode(length: Int = ROOM_CODE_LENGTH): String {
+        require(length in 4..32) { "length must be in 4..32" }
+        val chars = CharArray(length) {
+            PASSPHRASE_ALPHABET[secureRandom.nextInt(PASSPHRASE_ALPHABET.length)]
+        }
+        return String(chars)
+    }
+
+    /** Strips formatting dashes/spaces and validates an exact room code. */
+    fun normalizeRoomCode(raw: String, expectedLength: Int = ROOM_CODE_LENGTH): String? {
+        val clean = raw.lowercase().filter { it != '-' && !it.isWhitespace() }
+        if (clean.length != expectedLength) return null
+        return if (clean.all { it in PASSPHRASE_ALPHABET }) clean else null
+    }
+
+    fun formatRoomCode(code: String): String {
+        val clean = code.lowercase().filter { it != '-' && !it.isWhitespace() }
+        return if (clean.length == ROOM_CODE_LENGTH) {
+            "${clean.substring(0, 5)}-${clean.substring(5, 10)}"
+        } else {
+            code
+        }
     }
 
     fun generatePassphrase(length: Int = 8): String {
@@ -41,6 +61,11 @@ object HocoCrypto {
     /** Generates a random non-zero 24-bit per-transport salt to keep GCM nonces unique across rejoins. */
     fun generateSessionSalt(): Int {
         return secureRandom.nextInt(MAX_SESSION_SALT) + 1
+    }
+
+    /** Generates a client peerId in 2..MAX_SESSION_SALT so it never collides with host peerId 1. */
+    fun generatePeerId(): Int {
+        return secureRandom.nextInt(MAX_SESSION_SALT - 1) + 2
     }
 
     fun deriveRoomKey(
@@ -156,12 +181,12 @@ class SessionCipher(private val key: SecretKey) {
 }
 
 /**
- * 64-packet sliding anti-replay window.
+ * 256-packet sliding anti-replay window (tolerates multi-peer counter strides across 8 peers).
  * Split into [canAccept] and [markAccepted] so unauthenticated packets can never poison the window.
  */
 class ReplayWindow {
     private var highestCounter: Long = 0L
-    private var mask: Long = 0L
+    private val words = LongArray(WORDS)
 
     @Synchronized
     fun canAccept(counter: Long): Boolean {
@@ -171,7 +196,8 @@ class ReplayWindow {
         if (diff > 0L) return true
         val age = -diff
         if (age >= WINDOW_SIZE) return false
-        return (mask and (1L shl age.toInt())) == 0L
+        val idx = age.toInt()
+        return (words[idx ushr 6] and (1L shl (idx and 63))) == 0L
     }
 
     @Synchronized
@@ -179,21 +205,39 @@ class ReplayWindow {
         if (counter <= 0L) return
         if (highestCounter == 0L) {
             highestCounter = counter
-            mask = 1L
+            words.fill(0L)
+            words[0] = 1L
             return
         }
         val diff = counter - highestCounter
         if (diff > 0L) {
-            mask = if (diff >= WINDOW_SIZE) {
-                1L
+            if (diff >= WINDOW_SIZE) {
+                words.fill(0L)
+                words[0] = 1L
             } else {
-                (mask shl diff.toInt()) or 1L
+                val shift = diff.toInt()
+                val wordShift = shift ushr 6
+                val bitShift = shift and 63
+                for (i in WORDS - 1 downTo 0) {
+                    val src = i - wordShift
+                    words[i] = when {
+                        src < 0 -> 0L
+                        bitShift == 0 -> words[src]
+                        else -> {
+                            val hi = words[src] shl bitShift
+                            val lo = if (src - 1 >= 0) words[src - 1] ushr (64 - bitShift) else 0L
+                            hi or lo
+                        }
+                    }
+                }
+                words[0] = words[0] or 1L
             }
             highestCounter = counter
         } else {
             val age = -diff
             if (age < WINDOW_SIZE) {
-                mask = mask or (1L shl age.toInt())
+                val idx = age.toInt()
+                words[idx ushr 6] = words[idx ushr 6] or (1L shl (idx and 63))
             }
         }
     }
@@ -201,10 +245,11 @@ class ReplayWindow {
     @Synchronized
     fun reset() {
         highestCounter = 0L
-        mask = 0L
+        words.fill(0L)
     }
 
     companion object {
-        const val WINDOW_SIZE = 64L
+        private const val WORDS = 4
+        const val WINDOW_SIZE = 256L
     }
 }

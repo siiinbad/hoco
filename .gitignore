@@ -9,3 +9,11 @@ captures/
 *.jks
 *.keystore
 *.hprof
+dist/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.wav
+*.apk
+*.aab

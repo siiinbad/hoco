@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import com.hoco.intercom.model.HotspotCredentials
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.concurrent.atomic.AtomicInteger
 
 class HotspotController(context: Context) {
@@ -143,11 +144,13 @@ class HotspotController(context: Context) {
                                 delivered = true
                                 p2pGroupActive = true
                                 clearP2pRunnables()
-        releaseMulticastLock()
+                                releaseMulticastLock()
+                                val p2pIp = findP2pGroupOwnerAddress()?.hostAddress.orEmpty()
                                 onStarted(
                                     HotspotCredentials(
                                         ssid = group.networkName,
                                         passphrase = group.passphrase,
+                                        hostIp = p2pIp,
                                         isManualHotspot = false
                                     )
                                 )
@@ -526,12 +529,28 @@ class HotspotController(context: Context) {
     }
 
     /**
-     * Fallback for OEMs where LocalOnlyHotspot or WifiNetworkSpecifier misbehave:
-     * finds the currently connected Wi-Fi network and its IPv4 gateway address.
+     * Finds the local IPv4 address of an active Wi-Fi Direct group interface (e.g., p2p-wlan0-0)
+     * so Private Hotspot UDP sockets bind only to the P2P interface instead of the host's main Wi-Fi.
      */
-    fun findCurrentWifiNetwork(): Pair<Network?, InetAddress?> {
-        val info = findCurrentWifiLanInfo() ?: return null to null
-        return info.network to info.gatewayAddress
+    fun findP2pGroupOwnerAddress(): InetAddress? {
+        return try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                val name = iface.name.orEmpty().lowercase()
+                if (!name.startsWith("p2p") || !iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        return addr
+                    }
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun acquireMulticastLock() {

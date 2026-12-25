@@ -186,4 +186,26 @@ class HocoPacketTest {
         assertNotNull(HocoPacket.decodeAndDecrypt(good, HocoPacket.DIRECTION_CLIENT_TO_HOST, saltA, { false }, window, out, len, plain))
         assertNull(HocoPacket.decodeAndDecrypt(good, HocoPacket.DIRECTION_CLIENT_TO_HOST, saltA, { false }, window, out, len, plain))
     }
+
+    @Test
+    fun rosterTruncationWritesActualCountAndTruncateUtf8PreservesEmojiPairs() {
+        val entries = listOf(
+            RosterEntry(1, false, "HostName"),
+            RosterEntry(2, true, "PartnerOne"),
+            RosterEntry(3, false, "PartnerTwo")
+        )
+        // Small buffer fits only 1 entry (1 + 6 + 8 = 15 bytes), not 2 (15 + 16 = 31).
+        val smallOut = ByteArray(20)
+        val encodedLen = HocoPacket.encodeRosterPayload(entries, smallOut)
+        val decoded = HocoPacket.decodeRosterPayload(smallOut, 0, encodedLen)
+        assertNotNull(decoded)
+        assertEquals(1, decoded!!.size)
+        assertEquals("HostName", decoded[0].name)
+
+        // Two 4-byte emoji = 8 UTF-8 bytes; truncating to 6 bytes must yield 1 intact emoji (4 bytes), not a broken surrogate.
+        val emojis = "\uD83D\uDE00\uD83D\uDE00"
+        val truncated = HocoPacket.truncateUtf8(emojis, 6)
+        assertEquals(4, truncated.size)
+        assertEquals("\uD83D\uDE00", String(truncated, Charsets.UTF_8))
+    }
 }

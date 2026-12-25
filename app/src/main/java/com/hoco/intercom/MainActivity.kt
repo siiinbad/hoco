@@ -74,9 +74,9 @@ class MainActivity : ComponentActivity() {
                     initialDisplayName = initialDisplayName,
                     permissionHint = permissionHint,
                     onDisplayNameChanged = { name -> IntercomSessionController.setDisplayName(this, name) },
-                    onStartSharedWifiHost = { displayName, roomName, passphrase ->
+                    onStartSharedWifiHost = { displayName, roomName ->
                         runWithMicPermission {
-                            IntercomSessionController.startSharedWifiHost(this, displayName, roomName, passphrase)
+                            IntercomSessionController.startSharedWifiHost(this, displayName, roomName)
                         }
                     },
                     onStartPrivateHotspotHost = { displayName, roomName, passphrase ->
@@ -89,15 +89,23 @@ class MainActivity : ComponentActivity() {
                             IntercomSessionController.startManualHost(this, displayName)
                         }
                     },
-                    onJoinSharedWifi = { displayName, roomPin, hostIp ->
+                    onJoinSharedWifi = { displayName, roomCode, hostIp ->
                         runWithMicPermission {
-                            IntercomSessionController.joinSharedWifi(this, displayName, roomPin, hostIp)
+                            IntercomSessionController.joinSharedWifi(this, displayName, roomCode, hostIp)
                         }
                     },
                     onJoinHotspot = { displayName, ssid, pass ->
                         runWithPermissions(needWifiPerm = true) {
                             IntercomSessionController.joinHotspot(this, displayName, ssid, pass)
                         }
+                    },
+                    onJoinDirectHotspot = { displayName, ssid, pass, hostIp ->
+                        runWithMicPermission {
+                            IntercomSessionController.joinDirectHotspot(this, displayName, ssid, pass, hostIp)
+                        }
+                    },
+                    onRetrySession = {
+                        IntercomSessionController.retryLastSession(this)
                     },
                     onSendMessage = { text -> IntercomSessionController.sendChatMessage(text) },
                     onClearRoomMessages = { roomKey ->
@@ -107,6 +115,9 @@ class MainActivity : ComponentActivity() {
                     onToggleNoiseSuppression = { enabled ->
                         IntercomSessionController.setNoiseSuppression(enabled)
                     },
+                    onToggleVolumeKeyPtt = { enabled ->
+                        IntercomSessionController.setVolumeKeyPttEnabled(this, enabled)
+                    },
                     onLeaveSession = { IntercomSessionController.leaveSession(this) }
                 )
             }
@@ -114,8 +125,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val current = IntercomSessionController.state.value
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
-            IntercomSessionController.state.value.phase == ConnectionPhase.CONNECTED
+            current.volumeKeyPttEnabled &&
+            current.phase == ConnectionPhase.CONNECTED
         ) {
             if (!volumeKeyHeld) {
                 volumeKeyHeld = true

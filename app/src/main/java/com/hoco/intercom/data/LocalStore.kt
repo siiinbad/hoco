@@ -50,6 +50,14 @@ class LocalStore(
         prefs?.edit()?.putString(KEY_DISPLAY_NAME, clean)?.apply()
     }
 
+    fun getVolumeKeyPttEnabled(): Boolean {
+        return prefs?.getBoolean(KEY_VOLUME_KEY_PTT, false) ?: false
+    }
+
+    fun setVolumeKeyPttEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_VOLUME_KEY_PTT, enabled)?.apply()
+    }
+
     fun loadAll(): List<ChatMessage> {
         synchronized(lock) {
             return ensureLoadedLocked().toList()
@@ -62,6 +70,15 @@ class LocalStore(
             .entries
             .sortedByDescending { entry -> entry.value.maxOfOrNull { it.timestampMs } ?: 0L }
             .associate { it.key to it.value }
+    }
+
+    fun loadGroupedAsync(onLoaded: (Map<String, List<ChatMessage>>) -> Unit) {
+        val exec = ioExecutor
+        if (exec != null) {
+            exec.execute { onLoaded(groupedByRoom()) }
+        } else {
+            onLoaded(groupedByRoom())
+        }
     }
 
     fun append(message: ChatMessage): Boolean {
@@ -87,16 +104,6 @@ class LocalStore(
             val list = ensureLoadedLocked()
             list.removeAll { it.roomKey == roomKey }
             snapshot = list.toList()
-        }
-        persist(snapshot)
-    }
-
-    fun clearAll() {
-        val snapshot: List<ChatMessage>
-        synchronized(lock) {
-            val list = ensureLoadedLocked()
-            list.clear()
-            snapshot = emptyList()
         }
         persist(snapshot)
     }
@@ -155,6 +162,7 @@ class LocalStore(
         private const val MESSAGES_FILE_NAME = "hoco_messages.db"
         private const val PREFS_NAME = "hoco_prefs"
         private const val KEY_DISPLAY_NAME = "display_name"
+        private const val KEY_VOLUME_KEY_PTT = "volume_key_ptt"
 
         internal fun encodeLine(msg: ChatMessage): String {
             return buildString {

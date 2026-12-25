@@ -15,9 +15,11 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -38,7 +40,8 @@ class UdpIntercomTransport(
     private val roomSalt: String,
     private val alternateRoomSecret: String? = null,
     private val alternateRoomSalt: String? = null,
-    private val localPeerId: Int = if (isHost) HOST_DEFAULT_PEER_ID else HocoCrypto.generateSessionSalt(),
+    private val bindAddress: InetAddress? = null,
+    private val localPeerId: Int = if (isHost) HOST_DEFAULT_PEER_ID else HocoCrypto.generatePeerId(),
     private val localDisplayName: String = if (isHost) "Host" else "Member",
     private val roomName: String = "",
     private val discoveryTargets: List<InetAddress> = emptyList(),
@@ -61,7 +64,8 @@ class UdpIntercomTransport(
     private val onHandshakeTimeout: () -> Unit = {},
     private val onPeersChanged: (List<RoomParticipant>) -> Unit = {},
     private val onRoomInfoReceived: (roomName: String) -> Unit = {},
-    private val onChatMessage: (msgId: Long, senderId: Int, senderName: String, text: String) -> Unit = { _, _, _, _ -> }
+    private val onChatMessage: (msgId: Long, senderId: Int, senderName: String, text: String) -> Unit = { _, _, _, _ -> },
+    private val onChatDeliveryFailed: (msgId: Long) -> Unit = {}
 ) {
     private class PeerEndpoint(
         val address: InetSocketAddress,
@@ -89,7 +93,8 @@ class UdpIntercomTransport(
     private val handshakeTimedOut = AtomicBoolean(false)
     private val closedLatch = CountDownLatch(1)
     private val audioSeq = AtomicInteger(0)
-    private val txSessionSalt = HocoCrypto.generateSessionSalt()
+    @Volatile
+    private var txSessionSalt = HocoCrypto.generateSessionSalt()
     private val txCounter = AtomicLong(1L)
     private val lastReceivedAtMs = AtomicLong(0L)
     @Volatile
@@ -132,6 +137,19 @@ class UdpIntercomTransport(
 
     private val controlExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "hoco-udp-ctl").apply { isDaemon = true }
+    }
+    private val relayExecutor: ThreadPoolExecutor? = if (isHost) {
+        ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(32),
+            { r -> Thread(r, "hoco-udp-relay").apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardOldestPolicy()
+        )
+    } else {
+        null
     }
     private val sendLock = Any()
     private val sendPayloadScratch = ByteArray(HocoPacket.MAX_PLAINTEXT_SIZE)
@@ -190,14 +208,19 @@ class UdpIntercomTransport(
                         sendBufferSize = SOCKET_BUFFER_BYTES
                         receiveBufferSize = SOCKET_BUFFER_BYTES
                     }
-                    if (isHost || resolvedDiscoveryTargets.size > 1) {
+                    if (isHost || resolvedDiscoveryTargets.isNotEmpty()) {
                         ignoreErrors { broadcast = true }
                     }
                     // Crucial on no-internet hotspots and Shared Wi-Fi: bind UDP strictly to Wi-Fi.
                     if (network != null) {
                         ignoreErrors { network.bindSocket(this) }
                     }
-                    bind(InetSocketAddress(bindPort))
+                    val bindSockAddr = if (bindAddress != null) {
+                        InetSocketAddress(bindAddress, bindPort)
+                    } else {
+                        InetSocketAddress(bindPort)
+                    }
+                    bind(bindSockAddr)
                 }
             } catch (t: Throwable) {
                 running.set(false)
@@ -351,12 +374,20 @@ class UdpIntercomTransport(
         ignoreErrors {
             controlExecutor.execute {
                 if (isHost) {
+                    if (peers.isEmpty()) {
+                        onChatDeliveryFailed(msgId)
+                        return@execute
+                    }
                     for (peer in peers.values) {
                         enqueueChat(peer.address, peer.cipher, msgId, payload)
                     }
                 } else {
-                    val target = hostEndpoint ?: return@execute
-                    val c = primaryCipher ?: return@execute
+                    val target = hostEndpoint
+                    val c = primaryCipher
+                    if (!connected.get() || target == null || c == null) {
+                        onChatDeliveryFailed(msgId)
+                        return@execute
+                    }
                     enqueueChat(target, c, msgId, payload)
                 }
             }
@@ -399,6 +430,7 @@ class UdpIntercomTransport(
                 ignoreErrors { ka?.join(300) }
             }
         }
+        relayExecutor?.shutdownNow()
         controlExecutor.shutdown()
     }
 
@@ -450,10 +482,63 @@ class UdpIntercomTransport(
                 packetBuf = data,
                 length = length,
                 outPlaintext = plainBuf
-            ) ?: return
+            )
+            if (decoded != null) {
+                existing.lastReceivedAtMs = clockMs()
+                dispatchHostDecoded(existing, decoded.type, decoded.senderId, plainBuf, decoded.payloadOffset, decoded.payloadLength)
+                return
+            }
 
-            existing.lastReceivedAtMs = clockMs()
-            dispatchHostDecoded(existing, decoded.type, decoded.senderId, plainBuf, decoded.payloadOffset, decoded.payloadLength)
+            // Allow immediate authenticated rejoin from the same IP:port with a fresh non-retired salt.
+            val rejoinWindow = ReplayWindow()
+            var rejoinCipher: SessionCipher? = null
+            val rejoinDecoded = HocoPacket.decodeAndDecrypt(
+                cipher = pCipher,
+                expectedDirection = peerDirection,
+                expectedSessionSalt = null,
+                isSaltRetired = { salt ->
+                    salt == existing.sessionSalt || synchronized(retiredPeerSalts) { salt in retiredPeerSalts }
+                },
+                replayWindow = rejoinWindow,
+                packetBuf = data,
+                length = length,
+                outPlaintext = plainBuf
+            )?.also { rejoinCipher = pCipher }
+                ?: altCipher?.let { ac ->
+                    HocoPacket.decodeAndDecrypt(
+                        cipher = ac,
+                        expectedDirection = peerDirection,
+                        expectedSessionSalt = null,
+                        isSaltRetired = { salt ->
+                            salt == existing.sessionSalt || synchronized(retiredPeerSalts) { salt in retiredPeerSalts }
+                        },
+                        replayWindow = rejoinWindow,
+                        packetBuf = data,
+                        length = length,
+                        outPlaintext = plainBuf
+                    )?.also { rejoinCipher = ac }
+                }
+            if (rejoinDecoded == null || rejoinDecoded.type != PacketType.HELLO) return
+
+            retireSalt(existing.sessionSalt)
+            pendingChats.keys.removeIf { it.startsWith("${existing.address}|") }
+            if (existing.isTalking) {
+                onPeerTalkingChanged(existing.peerId, false)
+            }
+            val rejoined = PeerEndpoint(
+                address = senderAddr,
+                cipher = rejoinCipher!!,
+                sessionSalt = rejoinDecoded.sessionSalt,
+                peerId = rejoinDecoded.senderId,
+                displayName = HocoPacket.decodeHelloName(plainBuf, rejoinDecoded.payloadOffset, rejoinDecoded.payloadLength),
+                replayWindow = rejoinWindow,
+                lastReceivedAtMs = clockMs()
+            )
+            peers[senderAddr] = rejoined
+            sendHelloAck(rejoined)
+            markConnected()
+            broadcastRoster()
+            notifyHostRosterChanged()
             return
         }
 
@@ -541,22 +626,32 @@ class UdpIntercomTransport(
                 val pcmOff = offset + HocoPacket.AUDIO_HEADER_SIZE
                 val pcmLen = length - HocoPacket.AUDIO_HEADER_SIZE
                 if (pcmLen == HocoPacket.PCM_BYTES_PER_FRAME) {
-                    // Deliver to host speaker.
+                    // Deliver to host speaker immediately on rxThread.
                     onAudioPacket(sender.peerId, audioSeq, plainBuf, pcmOff, pcmLen)
 
-                    // Relay to all other peers with authoritative origin peerId (zero-copy).
-                    for (other in peers.values) {
-                        if (other.address == sender.address) continue
-                        synchronized(sendLock) {
-                            val payLen = HocoPacket.encodeAudioPayload(
-                                originPeerId = sender.peerId,
-                                audioSeq = audioSeq,
-                                pcm = plainBuf,
-                                pcmOffset = pcmOff,
-                                pcmLength = pcmLen,
-                                out = sendPayloadScratch
-                            )
-                            sendEncryptedLocked(other.cipher, PacketType.AUDIO, sendPayloadScratch, payLen, other.address)
+                    // Relay off rxThread so multi-peer encryption never stalls incoming reads.
+                    if (peers.size > 1) {
+                        val relayCopy = plainBuf.copyOfRange(pcmOff, pcmOff + pcmLen)
+                        val senderAddr = sender.address
+                        val originId = sender.peerId
+                        ignoreErrors {
+                            relayExecutor?.execute {
+                                if (!running.get()) return@execute
+                                for (other in peers.values) {
+                                    if (other.address == senderAddr) continue
+                                    synchronized(sendLock) {
+                                        val payLen = HocoPacket.encodeAudioPayload(
+                                            originPeerId = originId,
+                                            audioSeq = audioSeq,
+                                            pcm = relayCopy,
+                                            pcmOffset = 0,
+                                            pcmLength = pcmLen,
+                                            out = sendPayloadScratch
+                                        )
+                                        sendEncryptedLocked(other.cipher, PacketType.AUDIO, sendPayloadScratch, payLen, other.address)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -568,19 +663,29 @@ class UdpIntercomTransport(
                 val fecLen = length - HocoPacket.AUDIO_FEC_HEADER_SIZE
                 if (fecLen == HocoPacket.PCM_BYTES_PER_FRAME) {
                     onAudioFecPacket(sender.peerId, baseSeq, count, plainBuf, fecOff, fecLen)
-                    for (other in peers.values) {
-                        if (other.address == sender.address) continue
-                        synchronized(sendLock) {
-                            val payLen = HocoPacket.encodeAudioFecPayload(
-                                originPeerId = sender.peerId,
-                                baseSeq = baseSeq,
-                                count = count,
-                                parity = plainBuf,
-                                parityOffset = fecOff,
-                                parityLength = fecLen,
-                                out = sendPayloadScratch
-                            )
-                            sendEncryptedLocked(other.cipher, PacketType.AUDIO_FEC, sendPayloadScratch, payLen, other.address)
+                    if (peers.size > 1) {
+                        val relayCopy = plainBuf.copyOfRange(fecOff, fecOff + fecLen)
+                        val senderAddr = sender.address
+                        val originId = sender.peerId
+                        ignoreErrors {
+                            relayExecutor?.execute {
+                                if (!running.get()) return@execute
+                                for (other in peers.values) {
+                                    if (other.address == senderAddr) continue
+                                    synchronized(sendLock) {
+                                        val payLen = HocoPacket.encodeAudioFecPayload(
+                                            originPeerId = originId,
+                                            baseSeq = baseSeq,
+                                            count = count,
+                                            parity = relayCopy,
+                                            parityOffset = 0,
+                                            parityLength = fecLen,
+                                            out = sendPayloadScratch
+                                        )
+                                        sendEncryptedLocked(other.cipher, PacketType.AUDIO_FEC, sendPayloadScratch, payLen, other.address)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -746,7 +851,7 @@ class UdpIntercomTransport(
                 if (connected.compareAndSet(true, false)) {
                     retireSalt(clientPeerSessionSalt)
                     clientPeerSessionSalt = null
-                    pendingChats.clear()
+                    failPendingChats()
                     onPeerTalkingChanged(0, false)
                     onPeerLeft()
                 }
@@ -796,9 +901,13 @@ class UdpIntercomTransport(
                     val lastRx = lastReceivedAtMs.get()
                     if (lastRx > 0L && now - lastRx > disconnectTimeoutMs) {
                         if (connected.compareAndSet(true, false)) {
-                            retireSalt(clientPeerSessionSalt)
+                            // Rotate our outbound salt so the host accepts fresh HELLO retries,
+                            // and leave the host's salt un-retired so we can rejoin the same host.
+                            synchronized(sendLock) {
+                                rotateTxSaltLocked()
+                            }
                             clientPeerSessionSalt = null
-                            pendingChats.clear()
+                            failPendingChats()
                             onPeerTalkingChanged(0, false)
                             onConnectionLost()
                         }
@@ -951,6 +1060,7 @@ class UdpIntercomTransport(
             val p = entry.value
             if (p.attempts >= MAX_CHAT_ATTEMPTS) {
                 iter.remove()
+                onChatDeliveryFailed(p.msgId)
                 continue
             }
             if (now - p.lastSentAtMs >= CHAT_RETRY_INTERVAL_MS) {
@@ -961,6 +1071,29 @@ class UdpIntercomTransport(
                 }
             }
         }
+    }
+
+    private fun failPendingChats() {
+        val failedIds = LinkedHashSet<Long>()
+        val iter = pendingChats.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            failedIds.add(entry.value.msgId)
+            iter.remove()
+        }
+        for (id in failedIds) {
+            onChatDeliveryFailed(id)
+        }
+    }
+
+    private fun rotateTxSaltLocked() {
+        val prev = txSessionSalt
+        var next = HocoCrypto.generateSessionSalt()
+        while (next == prev) {
+            next = HocoCrypto.generateSessionSalt()
+        }
+        txSessionSalt = next
+        txCounter.set(1L)
     }
 
     private fun sendEncryptedLocked(
@@ -991,11 +1124,7 @@ class UdpIntercomTransport(
         synchronized(seenChatIds) {
             if (!seenChatIds.add(msgId)) return false
             if (seenChatIds.size > MAX_SEEN_CHAT_IDS) {
-                val first = seenChatIds.iterator()
-                if (first.hasNext()) {
-                    first.next()
-                    first.remove()
-                }
+                seenChatIds.firstOrNull()?.let { seenChatIds.remove(it) }
             }
             return true
         }
