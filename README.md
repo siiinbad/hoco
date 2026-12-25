@@ -2,6 +2,14 @@
 
 Offline Android push-to-talk (PTT) voice intercom and encrypted local chat for nearby groups (1 host + up to 8 peers). Works over shared Wi-Fi, a Wi-Fi Direct private hotspot, or a phone's built-in mobile hotspot with zero internet or mobile data usage.
 
+## Demo Screens
+
+![hoco UI showcase](output/hoco-preview.png)
+
+| Home | Start a Room | Join a Room | Connected · Talk | Encrypted Chat |
+| :---: | :---: | :---: | :---: | :---: |
+| ![Home](output/preview-home.png) | ![Start a Room](output/preview-host.png) | ![Join a Room](output/preview-join.png) | ![Connected Talk](output/preview-session.png) | ![Encrypted Chat](output/preview-chat.png) |
+
 ## Features
 
 - **48 kHz lossless PCM voice** (`10 ms` frames) with optional built-in voice DSP filter (high-pass, vocal presence shelf, noise gate, soft limiter) or bit-exact raw mode.
