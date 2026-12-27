@@ -99,7 +99,7 @@ class HotspotController(context: Context) {
                     } else if (!delivered) {
                         p2pGroupActive = false
                         stopInternal()
-                        onFailed("Wi-Fi Direct disconnected while starting the room. Try again or use your phone's own hotspot.")
+                        onFailed("Wi-Fi Direct disconnected while starting the room. Try again or use Phone Hotspot instead.")
                     }
                 }
             }
@@ -118,7 +118,7 @@ class HotspotController(context: Context) {
         val timeout = Runnable {
             if (generation.get() == token && !delivered) {
                 stopInternal()
-                onFailed("Couldn't start the Wi-Fi Direct room in time. Try again or use your phone's own hotspot.")
+                onFailed("Couldn't start the Wi-Fi Direct room in time. Try again or use Phone Hotspot instead.")
             }
         }
         p2pTimeoutRunnable = timeout
@@ -272,11 +272,11 @@ class HotspotController(context: Context) {
                             stopInternal()
                             val message = when (reason) {
                                 WifiP2pManager.P2P_UNSUPPORTED ->
-                                    "This phone doesn't support custom Wi-Fi Direct rooms. Use your phone's own hotspot instead."
+                                    "This phone doesn't support Direct Hotspot. Use Phone Hotspot instead."
                                 WifiP2pManager.BUSY ->
                                     "Wi-Fi Direct is busy right now. Wait a moment and try again."
                                 else ->
-                                    "Couldn't start custom room on this phone. Try using your phone's own hotspot."
+                                    "Couldn't start Direct Hotspot on this phone. Use Phone Hotspot instead."
                             }
                             onFailed(message)
                         }
@@ -352,13 +352,13 @@ class HotspotController(context: Context) {
                         hotspotReservation = null
                         val message = when (reason) {
                             ERROR_TETHERING_DISALLOWED ->
-                                "This phone blocked automatic hotspot. Turn on your phone's hotspot manually instead."
+                                "This phone blocked automatic hotspot. Use Phone Hotspot instead."
                             ERROR_INCOMPATIBLE_MODE ->
                                 "Turn off mobile hotspot or Wi-Fi Direct first, then try again."
                             ERROR_NO_CHANNEL ->
                                 "No Wi-Fi channel available right now. Wait a moment and try again."
                             else ->
-                                "Couldn't start automatic hotspot on this phone. Try using your phone's own hotspot."
+                                "Couldn't start Direct Hotspot on this phone. Use Phone Hotspot instead."
                         }
                         onFailed(message)
                     }

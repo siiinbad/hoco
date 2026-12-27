@@ -50,9 +50,9 @@ class MainActivity : ComponentActivity() {
                 !micGranted && !wifiGranted ->
                     "Allow Microphone and Nearby Wi-Fi access so hoco can connect and carry your voice."
                 !micGranted ->
-                    "Allow Microphone access so your partners can hear you when you hold the talk button."
+                    "Allow Microphone access so others can hear you when you hold the talk button."
                 else ->
-                    "Allow Nearby Wi-Fi access so your phones can create a direct hotspot."
+                    "Allow Nearby Wi-Fi access so hoco can create a Direct Hotspot."
             }
         }
     }
@@ -74,19 +74,19 @@ class MainActivity : ComponentActivity() {
                     initialDisplayName = initialDisplayName,
                     permissionHint = permissionHint,
                     onDisplayNameChanged = { name -> IntercomSessionController.setDisplayName(this, name) },
-                    onStartSharedWifiHost = { displayName, roomName ->
+                    onStartSharedWifiHost = { displayName, roomName, roomAccess ->
                         runWithMicPermission {
-                            IntercomSessionController.startSharedWifiHost(this, displayName, roomName)
+                            IntercomSessionController.startSharedWifiHost(this, displayName, roomName, roomAccess)
                         }
                     },
-                    onStartPrivateHotspotHost = { displayName, roomName, passphrase ->
+                    onStartPrivateHotspotHost = { displayName, roomName, passphrase, roomAccess ->
                         runWithPermissions(needWifiPerm = true) {
-                            IntercomSessionController.startHost(this, displayName, roomName, passphrase)
+                            IntercomSessionController.startHost(this, displayName, roomName, passphrase, roomAccess)
                         }
                     },
-                    onStartManualHost = { displayName ->
+                    onStartManualHost = { displayName, roomAccess ->
                         runWithMicPermission {
-                            IntercomSessionController.startManualHost(this, displayName)
+                            IntercomSessionController.startManualHost(this, displayName, roomAccess)
                         }
                     },
                     onJoinSharedWifi = { displayName, roomCode, hostIp ->
@@ -103,6 +103,18 @@ class MainActivity : ComponentActivity() {
                         runWithMicPermission {
                             IntercomSessionController.joinDirectHotspot(this, displayName, ssid, pass, hostIp)
                         }
+                    },
+                    onStartRoomDiscovery = {
+                        IntercomSessionController.startRoomDiscovery(this)
+                    },
+                    onStopRoomDiscovery = {
+                        IntercomSessionController.stopRoomDiscovery()
+                    },
+                    onApproveJoinRequest = { key ->
+                        IntercomSessionController.approveJoinRequest(key)
+                    },
+                    onDeclineJoinRequest = { key ->
+                        IntercomSessionController.declineJoinRequest(key)
                     },
                     onRetrySession = {
                         IntercomSessionController.retryLastSession(this)
@@ -163,9 +175,10 @@ class MainActivity : ComponentActivity() {
                 add(Manifest.permission.RECORD_AUDIO)
             }
             if (needWifiPerm) {
-                val wifiPerm = wifiRuntimePermission()
-                if (!hasPermission(wifiPerm)) {
-                    add(wifiPerm)
+                for (wifiPerm in wifiRuntimePermissions()) {
+                    if (!hasPermission(wifiPerm)) {
+                        add(wifiPerm)
+                    }
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -192,6 +205,17 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.NEARBY_WIFI_DEVICES
         } else {
             Manifest.permission.ACCESS_FINE_LOCATION
+        }
+    }
+
+    private fun wifiRuntimePermissions(): List<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            listOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
         }
     }
 

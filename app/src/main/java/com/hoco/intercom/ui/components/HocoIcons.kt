@@ -283,6 +283,36 @@ object HocoIcons {
         }.build()
     }
 
+    val ChevronRight: ImageVector by lazy {
+        ImageVector.Builder("HocoChevronRight", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(9f, 5f)
+                lineTo(16f, 12f)
+                lineTo(9f, 19f)
+            }
+        }.build()
+    }
+
+    val ChevronDown: ImageVector by lazy {
+        ImageVector.Builder("HocoChevronDown", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(5f, 9f)
+                lineTo(12f, 16f)
+                lineTo(19f, 9f)
+            }
+        }.build()
+    }
+
     val Send: ImageVector by lazy {
         ImageVector.Builder("HocoSend", 24.dp, 24.dp, 24f, 24f).apply {
             path(

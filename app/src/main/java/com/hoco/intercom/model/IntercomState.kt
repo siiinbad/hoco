@@ -8,7 +8,13 @@ enum class SessionRole {
 
 enum class RoomNetworkMode {
     SHARED_WIFI,
-    PRIVATE_HOTSPOT
+    PRIVATE_HOTSPOT,
+    PHONE_HOTSPOT
+}
+
+enum class RoomAccess {
+    PRIVATE,
+    PUBLIC
 }
 
 enum class ConnectionPhase {
@@ -16,6 +22,7 @@ enum class ConnectionPhase {
     STARTING,
     WAITING_FOR_PEER,
     CONNECTING,
+    AWAITING_APPROVAL,
     CONNECTED,
     DISCONNECTED,
     ERROR
@@ -33,7 +40,24 @@ data class HotspotCredentials(
     val roomCode: String = "",
     val hostIp: String = "",
     val isSharedWifi: Boolean = false,
-    val isManualHotspot: Boolean = false
+    val isManualHotspot: Boolean = false,
+    val isPublic: Boolean = false
+)
+
+data class DiscoveredRoom(
+    val serviceName: String,
+    val roomName: String,
+    val hostName: String,
+    val hostIp: String,
+    val port: Int,
+    val isPublic: Boolean,
+    val publicRoomCode: String = ""
+)
+
+data class PendingJoinRequest(
+    val peerId: Int,
+    val displayName: String,
+    val endpointKey: String
 )
 
 data class RoomParticipant(
@@ -74,5 +98,10 @@ data class IntercomUiState(
     val audioRoute: AudioRoute = AudioRoute.SPEAKER_OR_EARPIECE,
     val statusMessage: String = "",
     val errorMessage: String? = null,
-    val canFallbackToManualHotspot: Boolean = false
+    val canFallbackToManualHotspot: Boolean = false,
+    val roomAccess: RoomAccess = RoomAccess.PRIVATE,
+    val pendingJoinRequests: List<PendingJoinRequest> = emptyList(),
+    val discoveredRooms: List<DiscoveredRoom> = emptyList(),
+    val isScanningRooms: Boolean = false,
+    val discoveryError: String? = null
 )
