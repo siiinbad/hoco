@@ -208,4 +208,55 @@ class HocoPacketTest {
         assertEquals(4, truncated.size)
         assertEquals("\uD83D\uDE00", String(truncated, Charsets.UTF_8))
     }
+
+    @Test
+    fun joinPendingAndDeclinedRoundTripAndRejectNonEmptyPayload() {
+        val cipher = testCipher()
+        val window = ReplayWindow()
+        val out = ByteArray(HocoPacket.MAX_PACKET_SIZE)
+        val plain = ByteArray(HocoPacket.MAX_PLAINTEXT_SIZE)
+
+        var len = HocoPacket.encodeEncrypted(
+            cipher, PacketType.JOIN_PENDING, HocoPacket.DIRECTION_HOST_TO_CLIENT,
+            saltB, 1L, senderId = 1, payload = null, payloadLength = 0, outBuffer = out
+        )
+        val pending = HocoPacket.decodeAndDecrypt(
+            cipher, HocoPacket.DIRECTION_HOST_TO_CLIENT, null, { false }, window, out, len, plain
+        )
+        assertNotNull(pending)
+        assertEquals(PacketType.JOIN_PENDING, pending!!.type)
+        assertEquals(0, pending.payloadLength)
+
+        len = HocoPacket.encodeEncrypted(
+            cipher, PacketType.JOIN_DECLINED, HocoPacket.DIRECTION_HOST_TO_CLIENT,
+            saltB, 2L, senderId = 1, payload = null, payloadLength = 0, outBuffer = out
+        )
+        val declined = HocoPacket.decodeAndDecrypt(
+            cipher, HocoPacket.DIRECTION_HOST_TO_CLIENT, saltB, { false }, window, out, len, plain
+        )
+        assertNotNull(declined)
+        assertEquals(PacketType.JOIN_DECLINED, declined!!.type)
+        assertEquals(0, declined.payloadLength)
+
+        // Non-empty payload must be rejected for JOIN_PENDING and JOIN_DECLINED.
+        val badPay = byteArrayOf(1)
+        len = HocoPacket.encodeEncrypted(
+            cipher, PacketType.JOIN_PENDING, HocoPacket.DIRECTION_HOST_TO_CLIENT,
+            saltB, 3L, senderId = 1, payload = badPay, payloadLength = 1, outBuffer = out
+        )
+        assertNull(
+            HocoPacket.decodeAndDecrypt(
+                cipher, HocoPacket.DIRECTION_HOST_TO_CLIENT, saltB, { false }, window, out, len, plain
+            )
+        )
+        len = HocoPacket.encodeEncrypted(
+            cipher, PacketType.JOIN_DECLINED, HocoPacket.DIRECTION_HOST_TO_CLIENT,
+            saltB, 4L, senderId = 1, payload = badPay, payloadLength = 1, outBuffer = out
+        )
+        assertNull(
+            HocoPacket.decodeAndDecrypt(
+                cipher, HocoPacket.DIRECTION_HOST_TO_CLIENT, saltB, { false }, window, out, len, plain
+            )
+        )
+    }
 }

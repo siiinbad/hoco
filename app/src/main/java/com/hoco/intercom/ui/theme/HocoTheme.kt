@@ -11,26 +11,28 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 object HocoColors {
-    val BackgroundTop = Color(0xFF0A0E15)
-    val BackgroundBottom = Color(0xFF131A26)
+    val BackgroundTop = Color(0xFF0C121C)
+    val BackgroundBottom = Color(0xFF101826)
 
-    val GlassFill = Color(0x18FFFFFF)
-    val GlassFillStrong = Color(0x24FFFFFF)
-    val GlassFillSubtle = Color(0x0FFFFFFF)
-    val GlassBorder = Color(0x26FFFFFF)
-    val GlassBorderSubtle = Color(0x16FFFFFF)
+    val GlassFill = Color(0xFF141D2B)
+    val GlassFillStrong = Color(0xFF1C2738)
+    val GlassFillSubtle = Color(0xFF101723)
+    val GlassBorder = Color(0xFF2A3950)
+    val GlassBorderSubtle = Color(0xFF1E2A3C)
+    val SegmentTrack = Color(0xFF0F1622)
+    val DividerSubtle = Color(0xFF223045)
 
-    val TextPrimary = Color(0xFFF4F7FB)
-    val TextSecondary = Color(0xFFA9B4C4)
-    val TextMuted = Color(0xFF778498)
+    val TextPrimary = Color(0xFFF5F8FC)
+    val TextSecondary = Color(0xFFA8B5C7)
+    val TextMuted = Color(0xFF76859B)
 
-    // Official brand cyan from assets/hoco-logo.svg
+    // Brand cyan & semantic status accents
     val AccentMist = Color(0xFF60D5EE)
     val AccentEmerald = Color(0xFF34D399)
     val AccentAmber = Color(0xFFFBBF24)
     val AccentCoral = Color(0xFFF87171)
 
-    val DarkInk = Color(0xFF081018)
+    val DarkInk = Color(0xFF070C12)
 }
 
 private val HocoColorScheme = darkColorScheme(
@@ -42,7 +44,7 @@ private val HocoColorScheme = darkColorScheme(
     onBackground = HocoColors.TextPrimary,
     surface = HocoColors.BackgroundBottom,
     onSurface = HocoColors.TextPrimary,
-    surfaceVariant = Color(0xFF1C2433),
+    surfaceVariant = Color(0xFF1C2738),
     onSurfaceVariant = HocoColors.TextSecondary,
     error = HocoColors.AccentCoral,
     onError = HocoColors.DarkInk
@@ -52,9 +54,9 @@ private val HocoTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 32.sp,
-        lineHeight = 38.sp,
-        letterSpacing = (-0.8).sp,
+        fontSize = 28.sp,
+        lineHeight = 34.sp,
+        letterSpacing = (-0.6).sp,
         color = HocoColors.TextPrimary
     ),
     headlineSmall = TextStyle(
@@ -94,6 +96,14 @@ private val HocoTypography = Typography(
         lineHeight = 16.sp,
         letterSpacing = 0.2.sp,
         color = HocoColors.TextSecondary
+    ),
+    labelSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        letterSpacing = 0.8.sp,
+        color = HocoColors.TextMuted
     )
 )
 

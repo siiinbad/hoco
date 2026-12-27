@@ -2,6 +2,7 @@ package com.hoco.intercom.net
 
 import android.net.Network
 import android.os.SystemClock
+import com.hoco.intercom.model.PendingJoinRequest
 import com.hoco.intercom.model.RoomParticipant
 import com.hoco.intercom.protocol.HocoPacket
 import com.hoco.intercom.protocol.PacketType
@@ -53,6 +54,8 @@ class UdpIntercomTransport(
     private val heartbeatIntervalMs: Long = HEARTBEAT_INTERVAL_MS,
     private val disconnectTimeoutMs: Long = DISCONNECT_TIMEOUT_MS,
     private val handshakeTimeoutMs: Long = HANDSHAKE_TIMEOUT_MS,
+    private val requireJoinApproval: Boolean = false,
+    private val approvalTimeoutMs: Long = APPROVAL_TIMEOUT_MS,
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val onConnected: () -> Unit,
     private val onConnectionLost: () -> Unit,
@@ -62,10 +65,14 @@ class UdpIntercomTransport(
     private val onAudioFecPacket: (peerId: Int, baseSeq: Int, count: Int, buffer: ByteArray, offset: Int, length: Int) -> Unit = { _, _, _, _, _, _ -> },
     private val onFatalError: (String) -> Unit,
     private val onHandshakeTimeout: () -> Unit = {},
+    private val onApprovalTimeout: () -> Unit = {},
     private val onPeersChanged: (List<RoomParticipant>) -> Unit = {},
     private val onRoomInfoReceived: (roomName: String) -> Unit = {},
     private val onChatMessage: (msgId: Long, senderId: Int, senderName: String, text: String) -> Unit = { _, _, _, _ -> },
-    private val onChatDeliveryFailed: (msgId: Long) -> Unit = {}
+    private val onChatDeliveryFailed: (msgId: Long) -> Unit = {},
+    private val onPendingJoinRequestsChanged: (List<PendingJoinRequest>) -> Unit = {},
+    private val onAwaitingApproval: () -> Unit = {},
+    private val onJoinDeclined: () -> Unit = {}
 ) {
     private class PeerEndpoint(
         val address: InetSocketAddress,
@@ -87,10 +94,20 @@ class UdpIntercomTransport(
         var lastSentAtMs: Long = 0L
     )
 
+    private class DeclinedEntry(
+        val cipher: SessionCipher,
+        val sessionSalt: Int,
+        val peerId: Int,
+        val replayWindow: ReplayWindow,
+        val expiresAtMs: Long
+    )
+
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
     private val hasEverConnected = AtomicBoolean(false)
     private val handshakeTimedOut = AtomicBoolean(false)
+    private val awaitingApproval = AtomicBoolean(false)
+    private val declinedNotified = AtomicBoolean(false)
     private val closedLatch = CountDownLatch(1)
     private val audioSeq = AtomicInteger(0)
     @Volatile
@@ -100,6 +117,8 @@ class UdpIntercomTransport(
     @Volatile
     private var handshakeStartedAtMs: Long = 0L
     @Volatile
+    private var approvalStartedAtMs: Long = 0L
+    @Volatile
     private var localTalking = false
 
     private val myDirection: Byte =
@@ -107,8 +126,11 @@ class UdpIntercomTransport(
     private val peerDirection: Byte =
         if (isHost) HocoPacket.DIRECTION_CLIENT_TO_HOST else HocoPacket.DIRECTION_HOST_TO_CLIENT
 
-    // Host-side peer table.
+    // Host-side peer table & private-room approval queue.
     private val peers = ConcurrentHashMap<InetSocketAddress, PeerEndpoint>()
+    private val pendingPeers = ConcurrentHashMap<InetSocketAddress, PeerEndpoint>()
+    private val recentlyDeclined = ConcurrentHashMap<InetSocketAddress, DeclinedEntry>()
+    private val approvedPeerIds = ConcurrentHashMap.newKeySet<Int>()
     private val retiredPeerSalts = HashSet<Int>()
 
     // Client-side state.
@@ -238,6 +260,9 @@ class UdpIntercomTransport(
             primaryCipher = derivedPrimary
             alternateCipher = derivedAlternate
             peers.clear()
+            pendingPeers.clear()
+            recentlyDeclined.clear()
+            approvedPeerIds.clear()
             pendingChats.clear()
             synchronized(retiredPeerSalts) { retiredPeerSalts.clear() }
             synchronized(seenChatIds) { seenChatIds.clear() }
@@ -247,7 +272,10 @@ class UdpIntercomTransport(
             lastReceivedAtMs.set(0L)
             hasEverConnected.set(false)
             handshakeTimedOut.set(false)
+            awaitingApproval.set(false)
+            declinedNotified.set(false)
             handshakeStartedAtMs = clockMs()
+            approvalStartedAtMs = 0L
 
             if (isHost) {
                 notifyHostRosterChanged()
@@ -394,6 +422,59 @@ class UdpIntercomTransport(
         }
     }
 
+    fun approveJoinRequest(endpointKey: String) {
+        if (!isHost || !running.get()) return
+        ignoreErrors {
+            controlExecutor.execute {
+                val entry = pendingPeers.entries.firstOrNull { endpointKey(it.key) == endpointKey } ?: return@execute
+                val addr = entry.key
+                val peer = entry.value
+                if (!pendingPeers.remove(addr, peer)) return@execute
+                if (peers.size >= MAX_PEERS) {
+                    sendDeclinedBurst(peer.cipher, addr)
+                    recentlyDeclined[addr] = DeclinedEntry(
+                        cipher = peer.cipher,
+                        sessionSalt = peer.sessionSalt,
+                        peerId = peer.peerId,
+                        replayWindow = peer.replayWindow,
+                        expiresAtMs = clockMs() + DECLINE_GRACE_MS
+                    )
+                    notifyPendingRequestsChanged()
+                    return@execute
+                }
+                approvedPeerIds.add(peer.peerId)
+                peer.lastReceivedAtMs = clockMs()
+                peers[addr] = peer
+                sendHelloAck(peer)
+                markConnected()
+                broadcastRoster()
+                notifyHostRosterChanged()
+                notifyPendingRequestsChanged()
+            }
+        }
+    }
+
+    fun declineJoinRequest(endpointKey: String) {
+        if (!isHost || !running.get()) return
+        ignoreErrors {
+            controlExecutor.execute {
+                val entry = pendingPeers.entries.firstOrNull { endpointKey(it.key) == endpointKey } ?: return@execute
+                val addr = entry.key
+                val peer = entry.value
+                if (!pendingPeers.remove(addr, peer)) return@execute
+                sendDeclinedBurst(peer.cipher, addr)
+                recentlyDeclined[addr] = DeclinedEntry(
+                    cipher = peer.cipher,
+                    sessionSalt = peer.sessionSalt,
+                    peerId = peer.peerId,
+                    replayWindow = peer.replayWindow,
+                    expiresAtMs = clockMs() + DECLINE_GRACE_MS
+                )
+                notifyPendingRequestsChanged()
+            }
+        }
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
 
@@ -410,7 +491,10 @@ class UdpIntercomTransport(
                         for (peer in peers.values) {
                             sendPeerIdPacket(peer.cipher, PacketType.BYE, localPeerId, peer.address, allowWhileStopped = true)
                         }
-                    } else {
+                        for (pending in pendingPeers.values) {
+                            sendPeerIdPacket(pending.cipher, PacketType.BYE, localPeerId, pending.address, allowWhileStopped = true)
+                        }
+                    } else if (connected.get() || awaitingApproval.get()) {
                         val target = hostEndpoint
                         val c = primaryCipher
                         if (target != null && c != null) {
@@ -418,10 +502,18 @@ class UdpIntercomTransport(
                         }
                     }
                 }
+                val hadPending = pendingPeers.isNotEmpty()
                 peers.clear()
+                pendingPeers.clear()
+                recentlyDeclined.clear()
+                approvedPeerIds.clear()
                 pendingChats.clear()
                 socket = null
                 connected.set(false)
+                awaitingApproval.set(false)
+                if (isHost && hadPending) {
+                    notifyPendingRequestsChanged()
+                }
                 ignoreErrors { sockToClose?.close() }
                 closedLatch.countDown()
                 rx?.interrupt()
@@ -542,6 +634,122 @@ class UdpIntercomTransport(
             return
         }
 
+        // Recently declined peer: re-send JOIN_DECLINED on retry during grace window (handles UDP drops).
+        val declined = recentlyDeclined[senderAddr]
+        if (declined != null) {
+            val now = clockMs()
+            if (now <= declined.expiresAtMs) {
+                val retryDecoded = HocoPacket.decodeAndDecrypt(
+                    cipher = declined.cipher,
+                    expectedDirection = peerDirection,
+                    expectedSessionSalt = declined.sessionSalt,
+                    isSaltRetired = { salt -> synchronized(retiredPeerSalts) { salt in retiredPeerSalts } },
+                    replayWindow = declined.replayWindow,
+                    packetBuf = data,
+                    length = length,
+                    outPlaintext = plainBuf
+                )
+                if (retryDecoded != null &&
+                    retryDecoded.type == PacketType.HELLO &&
+                    retryDecoded.senderId == declined.peerId
+                ) {
+                    sendEmptyPacket(declined.cipher, PacketType.JOIN_DECLINED, senderAddr)
+                    return
+                }
+                if (retryDecoded != null && retryDecoded.type == PacketType.BYE) {
+                    if (recentlyDeclined.remove(senderAddr, declined)) {
+                        retireSalt(declined.sessionSalt)
+                    }
+                    return
+                }
+            } else if (recentlyDeclined.remove(senderAddr, declined)) {
+                retireSalt(declined.sessionSalt)
+            }
+        }
+
+        // Pending (unapproved) joiner in a Private room: only accept HELLO retries or BYE.
+        val pending = pendingPeers[senderAddr]
+        if (pending != null) {
+            val pendingDecoded = HocoPacket.decodeAndDecrypt(
+                cipher = pending.cipher,
+                expectedDirection = peerDirection,
+                expectedSessionSalt = pending.sessionSalt,
+                isSaltRetired = { salt -> synchronized(retiredPeerSalts) { salt in retiredPeerSalts } },
+                replayWindow = pending.replayWindow,
+                packetBuf = data,
+                length = length,
+                outPlaintext = plainBuf
+            )
+            if (pendingDecoded != null) {
+                pending.lastReceivedAtMs = clockMs()
+                when (pendingDecoded.type) {
+                    PacketType.BYE -> {
+                        if (pendingPeers.remove(senderAddr, pending)) {
+                            retireSalt(pending.sessionSalt)
+                            notifyPendingRequestsChanged()
+                        }
+                    }
+                    PacketType.HELLO -> {
+                        val updatedName = HocoPacket.decodeHelloName(plainBuf, pendingDecoded.payloadOffset, pendingDecoded.payloadLength)
+                        val nameChanged = updatedName != pending.displayName
+                        pending.displayName = updatedName
+                        sendEmptyPacket(pending.cipher, PacketType.JOIN_PENDING, senderAddr)
+                        if (nameChanged) notifyPendingRequestsChanged()
+                    }
+                    else -> {
+                        // Unapproved peers cannot send audio, PTT, or chat.
+                    }
+                }
+                return
+            }
+
+            // Allow fresh-salt HELLO retry from the same pending endpoint.
+            val retryWindow = ReplayWindow()
+            var retryCipher: SessionCipher? = null
+            val retryDecoded = HocoPacket.decodeAndDecrypt(
+                cipher = pCipher,
+                expectedDirection = peerDirection,
+                expectedSessionSalt = null,
+                isSaltRetired = { salt ->
+                    salt == pending.sessionSalt || synchronized(retiredPeerSalts) { salt in retiredPeerSalts }
+                },
+                replayWindow = retryWindow,
+                packetBuf = data,
+                length = length,
+                outPlaintext = plainBuf
+            )?.also { retryCipher = pCipher }
+                ?: altCipher?.let { ac ->
+                    HocoPacket.decodeAndDecrypt(
+                        cipher = ac,
+                        expectedDirection = peerDirection,
+                        expectedSessionSalt = null,
+                        isSaltRetired = { salt ->
+                            salt == pending.sessionSalt || synchronized(retiredPeerSalts) { salt in retiredPeerSalts }
+                        },
+                        replayWindow = retryWindow,
+                        packetBuf = data,
+                        length = length,
+                        outPlaintext = plainBuf
+                    )?.also { retryCipher = ac }
+                }
+            if (retryDecoded == null || retryDecoded.type != PacketType.HELLO) return
+
+            retireSalt(pending.sessionSalt)
+            val refreshed = PeerEndpoint(
+                address = senderAddr,
+                cipher = retryCipher!!,
+                sessionSalt = retryDecoded.sessionSalt,
+                peerId = retryDecoded.senderId,
+                displayName = HocoPacket.decodeHelloName(plainBuf, retryDecoded.payloadOffset, retryDecoded.payloadLength),
+                replayWindow = retryWindow,
+                lastReceivedAtMs = clockMs()
+            )
+            pendingPeers[senderAddr] = refreshed
+            sendEmptyPacket(refreshed.cipher, PacketType.JOIN_PENDING, senderAddr)
+            notifyPendingRequestsChanged()
+            return
+        }
+
         // New joiner.
         if (peers.size >= MAX_PEERS) return
         val tempWindow = ReplayWindow()
@@ -572,12 +780,32 @@ class UdpIntercomTransport(
         // Require non-BYE valid packet to register a peer.
         if (decoded.type == PacketType.BYE) return
 
+        if (requireJoinApproval && decoded.senderId !in approvedPeerIds) {
+            if (decoded.type != PacketType.HELLO) return
+            if (pendingPeers.size >= MAX_PENDING_PEERS) return
+            val name = HocoPacket.decodeHelloName(plainBuf, decoded.payloadOffset, decoded.payloadLength)
+            val pendingPeer = PeerEndpoint(
+                address = senderAddr,
+                cipher = matchedCipher!!,
+                sessionSalt = decoded.sessionSalt,
+                peerId = decoded.senderId,
+                displayName = name,
+                replayWindow = tempWindow,
+                lastReceivedAtMs = clockMs()
+            )
+            pendingPeers[senderAddr] = pendingPeer
+            sendEmptyPacket(pendingPeer.cipher, PacketType.JOIN_PENDING, senderAddr)
+            notifyPendingRequestsChanged()
+            return
+        }
+
         val name = if (decoded.type == PacketType.HELLO) {
             HocoPacket.decodeHelloName(plainBuf, decoded.payloadOffset, decoded.payloadLength)
         } else {
             "Member"
         }
 
+        approvedPeerIds.add(decoded.senderId)
         val newPeer = PeerEndpoint(
             address = senderAddr,
             cipher = matchedCipher!!,
@@ -728,7 +956,7 @@ class UdpIntercomTransport(
             PacketType.BYE -> {
                 removeHostPeer(sender, graceful = true)
             }
-            PacketType.HELLO_ACK, PacketType.ROSTER -> {
+            PacketType.HELLO_ACK, PacketType.ROSTER, PacketType.JOIN_PENDING, PacketType.JOIN_DECLINED -> {
                 // Host ignores client-sent host-only control messages.
             }
         }
@@ -854,6 +1082,23 @@ class UdpIntercomTransport(
                     failPendingChats()
                     onPeerTalkingChanged(0, false)
                     onPeerLeft()
+                } else if (awaitingApproval.compareAndSet(true, false)) {
+                    declinedNotified.set(true)
+                    retireSalt(clientPeerSessionSalt)
+                    clientPeerSessionSalt = null
+                    onPeerLeft()
+                }
+            }
+            PacketType.JOIN_PENDING -> {
+                if (!connected.get() && awaitingApproval.compareAndSet(false, true)) {
+                    approvalStartedAtMs = clockMs()
+                    onAwaitingApproval()
+                }
+            }
+            PacketType.JOIN_DECLINED -> {
+                if (declinedNotified.compareAndSet(false, true)) {
+                    awaitingApproval.set(false)
+                    onJoinDeclined()
                 }
             }
             PacketType.HELLO -> {
@@ -873,9 +1118,42 @@ class UdpIntercomTransport(
                         removeHostPeer(peer, graceful = false)
                     }
                 }
+                var pendingExpired = false
+                for (pending in pendingPeers.values) {
+                    if (now - pending.lastReceivedAtMs > disconnectTimeoutMs) {
+                        if (pendingPeers.remove(pending.address, pending)) {
+                            retireSalt(pending.sessionSalt)
+                            pendingExpired = true
+                        }
+                    }
+                }
+                if (pendingExpired) {
+                    notifyPendingRequestsChanged()
+                }
+                for (declined in recentlyDeclined.values) {
+                    if (now > declined.expiresAtMs) {
+                        val addr = recentlyDeclined.entries.firstOrNull { it.value === declined }?.key
+                        if (addr != null && recentlyDeclined.remove(addr, declined)) {
+                            retireSalt(declined.sessionSalt)
+                        }
+                    }
+                }
             } else {
+                if (declinedNotified.get()) break
                 if (!connected.get()) {
-                    if (resolvedDiscoveryTargets.isNotEmpty()) {
+                    if (awaitingApproval.get()) {
+                        if (approvalTimeoutMs > 0L && now - approvalStartedAtMs > approvalTimeoutMs) {
+                            if (handshakeTimedOut.compareAndSet(false, true)) {
+                                onApprovalTimeout()
+                            }
+                            break
+                        }
+                        val target = hostEndpoint
+                        val c = primaryCipher
+                        if (target != null && c != null) {
+                            sendHello(c, target)
+                        }
+                    } else if (resolvedDiscoveryTargets.isNotEmpty()) {
                         if (!hasEverConnected.get() &&
                             handshakeTimeoutMs > 0L &&
                             now - handshakeStartedAtMs > handshakeTimeoutMs
@@ -1141,11 +1419,33 @@ class UdpIntercomTransport(
     }
 
     private fun markConnected() {
+        awaitingApproval.set(false)
         hasEverConnected.set(true)
         if (connected.compareAndSet(false, true)) {
             onConnected()
         }
     }
+
+    private fun sendDeclinedBurst(cipher: SessionCipher, target: InetSocketAddress) {
+        sendEmptyPacket(cipher, PacketType.JOIN_DECLINED, target)
+        sendEmptyPacket(cipher, PacketType.JOIN_DECLINED, target)
+    }
+
+    private fun notifyPendingRequestsChanged() {
+        val list = pendingPeers.entries
+            .map { (addr, peer) ->
+                PendingJoinRequest(
+                    peerId = peer.peerId,
+                    displayName = peer.displayName,
+                    endpointKey = endpointKey(addr)
+                )
+            }
+            .sortedBy { it.displayName.lowercase() }
+        onPendingJoinRequestsChanged(list)
+    }
+
+    private fun endpointKey(addr: InetSocketAddress): String =
+        "${addr.address.hostAddress}:${addr.port}"
 
     private fun chatKey(target: InetSocketAddress, msgId: Long): String = "$target|$msgId"
 
@@ -1162,7 +1462,10 @@ class UdpIntercomTransport(
         const val HEARTBEAT_INTERVAL_MS = 1_000L
         const val DISCONNECT_TIMEOUT_MS = 3_000L
         const val HANDSHAKE_TIMEOUT_MS = 12_000L
+        const val APPROVAL_TIMEOUT_MS = 60_000L
+        const val DECLINE_GRACE_MS = 5_000L
         const val MAX_PEERS = 8
+        const val MAX_PENDING_PEERS = 12
         const val HOST_DEFAULT_PEER_ID = 1
         const val FEC_GROUP_SIZE = 4
         private const val DSCP_EF_VOICE = 0xB8

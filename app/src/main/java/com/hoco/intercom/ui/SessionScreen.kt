@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,7 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -71,6 +72,7 @@ import com.hoco.intercom.model.ChatMessage
 import com.hoco.intercom.model.ConnectionPhase
 import com.hoco.intercom.model.HotspotCredentials
 import com.hoco.intercom.model.IntercomUiState
+import com.hoco.intercom.model.PendingJoinRequest
 import com.hoco.intercom.model.RoomParticipant
 import com.hoco.intercom.model.SessionRole
 import com.hoco.intercom.protocol.HocoPacket
@@ -92,6 +94,8 @@ internal fun SessionContent(
     onToggleVolumeKeyPtt: (Boolean) -> Unit,
     onSendMessage: (String) -> Unit,
     onStartManualHost: () -> Unit,
+    onApproveJoinRequest: (String) -> Unit,
+    onDeclineJoinRequest: (String) -> Unit,
     onRetrySession: () -> Unit,
     onJoinSharedWifi: () -> Unit,
     onJoinDirectHotspot: (ssid: String, passphrase: String, hostIp: String) -> Unit,
@@ -103,8 +107,13 @@ internal fun SessionContent(
     var draftMessage by rememberSaveable { mutableStateOf("") }
     var showCredsWhileConnected by rememberSaveable { mutableStateOf(false) }
 
-    // Back returns Chat -> Talk; on error/disconnected screens Back leaves cleanly.
-    BackHandler(enabled = activeTab == 1 || state.phase == ConnectionPhase.ERROR || state.phase == ConnectionPhase.DISCONNECTED) {
+    // Back returns Chat -> Talk; on awaiting-approval/error/disconnected screens Back leaves cleanly.
+    BackHandler(
+        enabled = activeTab == 1 ||
+            state.phase == ConnectionPhase.AWAITING_APPROVAL ||
+            state.phase == ConnectionPhase.ERROR ||
+            state.phase == ConnectionPhase.DISCONNECTED
+    ) {
         if (activeTab == 1) {
             activeTab = 0
         } else {
@@ -125,7 +134,10 @@ internal fun SessionContent(
 
     val statusColor = when (state.phase) {
         ConnectionPhase.CONNECTED -> HocoColors.AccentEmerald
-        ConnectionPhase.WAITING_FOR_PEER, ConnectionPhase.CONNECTING, ConnectionPhase.STARTING ->
+        ConnectionPhase.WAITING_FOR_PEER,
+        ConnectionPhase.CONNECTING,
+        ConnectionPhase.AWAITING_APPROVAL,
+        ConnectionPhase.STARTING ->
             HocoColors.AccentAmber
         ConnectionPhase.DISCONNECTED, ConnectionPhase.ERROR -> HocoColors.AccentCoral
         ConnectionPhase.IDLE -> HocoColors.AccentMist
@@ -136,9 +148,10 @@ internal fun SessionContent(
         ConnectionPhase.STARTING -> "Starting room…"
         ConnectionPhase.WAITING_FOR_PEER -> "Waiting for members"
         ConnectionPhase.CONNECTING -> "Connecting…"
-        ConnectionPhase.CONNECTED -> if (memberCount >= 2) "Connected · $memberCount in room" else "Connected · Encrypted"
+        ConnectionPhase.AWAITING_APPROVAL -> "Waiting for approval…"
+        ConnectionPhase.CONNECTED -> if (memberCount >= 2) "Connected · $memberCount" else "Connected"
         ConnectionPhase.DISCONNECTED -> state.statusMessage.ifEmpty { "Disconnected" }
-        ConnectionPhase.ERROR -> "Couldn't connect"
+        ConnectionPhase.ERROR -> state.statusMessage.ifEmpty { "Connection failed" }
         ConnectionPhase.IDLE -> "Ready"
     }
 
@@ -218,7 +231,7 @@ internal fun SessionContent(
         ) {
             AudioRoutePill(
                 audioRoute = state.audioRoute,
-                compact = false,
+                compact = true,
                 modifier = Modifier.weight(1f)
             )
             NoiseFilterChip(
@@ -236,56 +249,24 @@ internal fun SessionContent(
             ParticipantsStrip(participants = state.participants)
         }
 
-        // Talk / Chat tab switcher
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            ModePill(
-                label = "Talk",
-                selected = activeTab == 0,
-                accent = HocoColors.AccentEmerald,
-                modifier = Modifier.weight(1f),
-                onClick = { activeTab = 0 }
+        // Host join confirmation requests (visible on both Talk and Chat tabs)
+        if (state.role == SessionRole.HOST && state.pendingJoinRequests.isNotEmpty()) {
+            PendingJoinRequestsCard(
+                requests = state.pendingJoinRequests,
+                onApprove = onApproveJoinRequest,
+                onDecline = onDeclineJoinRequest
             )
-            MatteGlassPill(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { activeTab = 1 },
-                fillColor = if (activeTab == 1) HocoColors.AccentMist.copy(alpha = 0.22f) else HocoColors.GlassFillSubtle,
-                borderTint = if (activeTab == 1) HocoColors.AccentMist.copy(alpha = 0.65f) else HocoColors.GlassBorder
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 11.dp)
-                ) {
-                    Text(
-                        text = "Chat",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (activeTab == 1) HocoColors.TextPrimary else HocoColors.TextSecondary
-                    )
-                    if (unreadCount > 0) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(HocoColors.AccentMist)
-                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                        ) {
-                            Text(
-                                text = unreadCount.toString(),
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = HocoColors.DarkInk
-                            )
-                        }
-                    }
-                }
-            }
         }
+
+        // Talk / Chat tab switcher
+        SegmentedSwitch(
+            options = listOf(
+                SegmentedOption("Talk", accent = HocoColors.AccentEmerald),
+                SegmentedOption("Chat", badgeCount = unreadCount, accent = HocoColors.AccentMist)
+            ),
+            selectedIndex = activeTab,
+            onSelect = { activeTab = it }
+        )
 
         if (activeTab == 0) {
             // TALK TAB
@@ -304,19 +285,42 @@ internal fun SessionContent(
                     if (state.role == SessionRole.HOST && creds != null) {
                         val shouldShowCard = state.phase != ConnectionPhase.CONNECTED || showCredsWhileConnected
                         if (state.phase == ConnectionPhase.CONNECTED) {
-                            Text(
-                                text = if (showCredsWhileConnected) "Hide room details" else "Show room details",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = HocoColors.TextSecondary,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { showCredsWhileConnected = !showCredsWhileConnected }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                            )
+                            MatteGlassPill(
+                                fillColor = HocoColors.GlassFillSubtle,
+                                borderTint = HocoColors.GlassBorderSubtle,
+                                modifier = Modifier.clickable { showCredsWhileConnected = !showCredsWhileConnected }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        text = "Room details",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = HocoColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = if (showCredsWhileConnected) "Hide" else "Show",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = HocoColors.AccentMist
+                                    )
+                                    Icon(
+                                        imageVector = if (showCredsWhileConnected) HocoIcons.ChevronDown else HocoIcons.ChevronRight,
+                                        contentDescription = null,
+                                        tint = HocoColors.TextSecondary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
                         }
                         AnimatedVisibility(visible = shouldShowCard) {
                             CredentialsCard(creds = creds)
                         }
+                    }
+
+                    if (state.phase == ConnectionPhase.AWAITING_APPROVAL) {
+                        AwaitingApprovalCard()
                     }
 
                     if (state.errorMessage != null) {
@@ -336,7 +340,7 @@ internal fun SessionContent(
                     val lastMsg = state.messages.lastOrNull()
                     if (lastMsg != null) {
                         MatteGlassCard(
-                            cornerRadius = 14.dp,
+                            cornerRadius = 10.dp,
                             fillColor = HocoColors.GlassFillSubtle,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -397,9 +401,9 @@ internal fun SessionContent(
                         talkingOthers.size > 1 -> "${talkingOthers.size} people speaking…"
                         state.isPeerTalking -> "Someone is speaking…"
                         state.phase == ConnectionPhase.CONNECTED -> if (state.volumeKeyPttEnabled) {
-                            "Hold to talk  •  or Volume Down"
+                            "Hold button or Volume Down to talk"
                         } else {
-                            "Hold to talk"
+                            "Hold button to talk"
                         }
                         else -> state.statusMessage
                     }
@@ -436,19 +440,30 @@ private fun VolumePttChip(
     enabled: Boolean,
     onToggle: () -> Unit
 ) {
-    val tint = if (enabled) HocoColors.AccentAmber else HocoColors.TextSecondary
+    val dotColor = if (enabled) HocoColors.AccentAmber else HocoColors.TextMuted.copy(alpha = 0.55f)
     MatteGlassPill(
         fillColor = if (enabled) HocoColors.AccentAmber.copy(alpha = 0.16f) else HocoColors.GlassFillSubtle,
-        borderTint = if (enabled) tint.copy(alpha = 0.48f) else HocoColors.GlassBorderSubtle,
+        borderTint = if (enabled) HocoColors.AccentAmber.copy(alpha = 0.48f) else HocoColors.GlassBorderSubtle,
         modifier = Modifier.clickable(onClick = onToggle)
     ) {
-        Text(
-            text = if (enabled) "Vol PTT" else "Vol norm",
-            style = MaterialTheme.typography.labelMedium,
-            color = if (enabled) HocoColors.TextPrimary else HocoColors.TextSecondary,
-            maxLines = 1,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)
-        )
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "Vol− PTT",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (enabled) HocoColors.TextPrimary else HocoColors.TextSecondary,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -480,8 +495,8 @@ private fun ParticipantsStrip(participants: List<RoomParticipant>) {
                     Text(
                         text = buildString {
                             append(member.name)
-                            if (member.isSelf) append(" (you)")
-                            else if (member.isHost) append(" · host")
+                            if (member.isSelf) append(" (You)")
+                            else if (member.isHost) append(" · Host")
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = if (member.isTalking) HocoColors.TextPrimary else HocoColors.TextSecondary,
@@ -511,7 +526,7 @@ private fun ChatPanel(
 
     Column(modifier = modifier.fillMaxWidth()) {
         MatteGlassCard(
-            cornerRadius = 20.dp,
+            cornerRadius = 12.dp,
             fillColor = HocoColors.GlassFillSubtle,
             modifier = Modifier
                 .weight(1f)
@@ -571,14 +586,14 @@ private fun ChatPanel(
                 ),
                 keyboardActions = KeyboardActions(onSend = { if (sendReady) onSend() }),
                 colors = glassFieldColors(),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.weight(1f)
             )
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(52.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(if (sendReady) HocoColors.AccentMist else HocoColors.GlassFillStrong)
                     .clickable(enabled = sendReady, onClick = onSend)
             ) {
@@ -611,17 +626,24 @@ private fun ErrorRecoveryCard(
         !creds.isSharedWifi &&
         !creds.isManualHotspot &&
         creds.passphrase.isNotEmpty()
+    val isApprovalFailure = state.statusMessage == "Request declined" ||
+        state.statusMessage == "Approval timed out"
 
     MatteGlassCard(
-        cornerRadius = 18.dp,
-        fillColor = HocoColors.AccentCoral.copy(alpha = 0.14f),
-        borderTint = HocoColors.AccentCoral.copy(alpha = 0.42f),
+        cornerRadius = 12.dp,
+        fillColor = Color(0xFF231619),
+        borderTint = HocoColors.AccentCoral.copy(alpha = 0.45f),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Text(
+                text = state.statusMessage.ifEmpty { "Connection error" }.uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                color = HocoColors.AccentCoral
+            )
             Text(
                 text = state.errorMessage.orEmpty(),
                 style = MaterialTheme.typography.bodyMedium,
@@ -632,18 +654,18 @@ private fun ErrorRecoveryCard(
                     if (state.canFallbackToManualHotspot) {
                         Button(
                             onClick = onStartManualHost,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = HocoColors.AccentMist,
                                 contentColor = HocoColors.DarkInk
                             )
                         ) {
-                            Text("Use phone's own hotspot")
+                            Text("Use Phone Hotspot")
                         }
                     }
                     Button(
                         onClick = onRetrySession,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (state.canFallbackToManualHotspot) HocoColors.GlassFillStrong else HocoColors.AccentMist,
                             contentColor = if (state.canFallbackToManualHotspot) HocoColors.TextPrimary else HocoColors.DarkInk
@@ -652,12 +674,23 @@ private fun ErrorRecoveryCard(
                         Text("Retry")
                     }
                 }
+            } else if (state.role == SessionRole.JOIN && isApprovalFailure) {
+                Button(
+                    onClick = onRetrySession,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = HocoColors.AccentMist,
+                        contentColor = HocoColors.DarkInk
+                    )
+                ) {
+                    Text("Request again")
+                }
             } else if (state.role == SessionRole.JOIN) {
                 if (!isPrivateHotspotJoin) {
                     OutlinedTextField(
                         value = joinCode,
                         onValueChange = onJoinCodeChange,
-                        label = { Text("10-character room code") },
+                        label = { Text("Room code") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(
                             capitalization = KeyboardCapitalization.None,
@@ -665,7 +698,7 @@ private fun ErrorRecoveryCard(
                             autoCorrectEnabled = false
                         ),
                         colors = glassFieldColors(),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -679,14 +712,14 @@ private fun ErrorRecoveryCard(
                         autoCorrectEnabled = false
                     ),
                     colors = glassFieldColors(),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (isPrivateHotspotJoin) {
                         Button(
                             onClick = { onJoinDirectHotspot(creds.ssid, creds.passphrase, joinHostIp) },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = HocoColors.AccentMist,
                                 contentColor = HocoColors.DarkInk
@@ -698,7 +731,7 @@ private fun ErrorRecoveryCard(
                         Button(
                             onClick = onJoinSharedWifi,
                             enabled = HocoCrypto.normalizeRoomCode(joinCode) != null,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = HocoColors.AccentMist,
                                 contentColor = HocoColors.DarkInk,
@@ -719,6 +752,147 @@ private fun ErrorRecoveryCard(
 }
 
 @Composable
+private fun PendingJoinRequestsCard(
+    requests: List<PendingJoinRequest>,
+    onApprove: (String) -> Unit,
+    onDecline: (String) -> Unit
+) {
+    MatteGlassCard(
+        cornerRadius = 12.dp,
+        fillColor = Color(0xFF1F1C14),
+        borderTint = HocoColors.AccentAmber.copy(alpha = 0.48f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            SectionLabel(
+                text = if (requests.size == 1) "Join request" else "Join requests (${requests.size})"
+            )
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 148.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                requests.forEach { req ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "${req.displayName} wants to join",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = HocoColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(HocoColors.AccentCoral.copy(alpha = 0.14f))
+                                .border(1.dp, HocoColors.AccentCoral.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                .clickable { onDecline(req.endpointKey) }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                text = "Decline",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = HocoColors.AccentCoral
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(HocoColors.AccentEmerald)
+                                .clickable { onApprove(req.endpointKey) }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                text = "Approve",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = HocoColors.DarkInk
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AwaitingApprovalCard() {
+    MatteGlassCard(
+        cornerRadius = 12.dp,
+        fillColor = Color(0xFF1F1C14),
+        borderTint = HocoColors.AccentAmber.copy(alpha = 0.42f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp)
+        ) {
+            Icon(
+                imageVector = HocoIcons.Lock,
+                contentDescription = null,
+                tint = HocoColors.AccentAmber,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = "Waiting for host approval",
+                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
+                    color = HocoColors.TextPrimary
+                )
+                Text(
+                    text = "The host has been notified. You'll enter the room as soon as they approve.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = HocoColors.TextSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccessBadge(isPublic: Boolean) {
+    val tint = if (isPublic) HocoColors.AccentAmber else HocoColors.AccentEmerald
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(tint.copy(alpha = 0.14f))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        if (!isPublic) {
+            Icon(
+                imageVector = HocoIcons.Lock,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(11.dp)
+            )
+        }
+        Text(
+            text = if (isPublic) "Public" else "Private",
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            ),
+            color = tint
+        )
+    }
+}
+
+@Composable
 private fun CredentialsCard(creds: HotspotCredentials) {
     val context = LocalContext.current
     var copied by rememberSaveable(creds.roomCode, creds.passphrase, creds.ssid) { mutableStateOf(false) }
@@ -735,11 +909,17 @@ private fun CredentialsCard(creds: HotspotCredentials) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "Same Wi-Fi room · share code",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = HocoColors.AccentEmerald
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Wi-Fi Room",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = HocoColors.AccentEmerald
+                        )
+                        AccessBadge(isPublic = creds.isPublic)
+                    }
                     CopyButton(copied = copied) {
                         val clip = buildString {
                             append("Room: ").append(creds.ssid)
@@ -758,7 +938,7 @@ private fun CredentialsCard(creds: HotspotCredentials) {
                     CredentialRow(label = "Host IP", value = creds.hostIp)
                 }
                 Text(
-                    text = "Anyone on this Wi-Fi can join with this room code. Use Host IP only if auto-find is blocked.",
+                    text = "Others on this Wi-Fi open Join → Room Code. Use Host IP only if auto-discovery is blocked.",
                     style = MaterialTheme.typography.labelMedium,
                     color = HocoColors.TextMuted
                 )
@@ -768,18 +948,24 @@ private fun CredentialsCard(creds: HotspotCredentials) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "Use your phone's hotspot",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = HocoColors.TextPrimary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Phone Hotspot",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = HocoColors.AccentAmber
+                        )
+                        AccessBadge(isPublic = creds.isPublic)
+                    }
                     CopyButton(copied = copied, label = if (copied) "Copied" else "Copy code") {
                         copySensitive(context, "hoco room code", formattedCode)
                         copied = true
                     }
                 }
                 Text(
-                    text = "1. Turn on Mobile Hotspot in phone Settings.\n2. Ask members to join it, pick \"Same Wi-Fi\" in Join, and enter this code:",
+                    text = "1. Turn on Mobile Hotspot in Settings.\n2. Friends connect to it, then open Join → Room Code.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = HocoColors.TextSecondary
                 )
@@ -790,14 +976,20 @@ private fun CredentialsCard(creds: HotspotCredentials) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "Private hotspot details",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = HocoColors.TextSecondary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Direct Hotspot",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = HocoColors.AccentMist
+                        )
+                        AccessBadge(isPublic = creds.isPublic)
+                    }
                     CopyButton(copied = copied) {
                         val clip = buildString {
-                            append("Name: ").append(creds.ssid)
+                            append("Hotspot name: ").append(creds.ssid)
                             append("\nPassword: ").append(creds.passphrase)
                             if (creds.hostIp.isNotEmpty()) {
                                 append("\nHost IP: ").append(creds.hostIp)
@@ -807,13 +999,13 @@ private fun CredentialsCard(creds: HotspotCredentials) {
                         copied = true
                     }
                 }
-                CredentialRow(label = "Name", value = creds.ssid)
+                CredentialRow(label = "Hotspot name", value = creds.ssid)
                 CredentialRow(label = "Password", value = creds.passphrase)
                 if (creds.hostIp.isNotEmpty()) {
                     CredentialRow(label = "Host IP", value = creds.hostIp)
                 }
                 Text(
-                    text = "Join in hoco under Private Hotspot, or join this Wi-Fi in phone Settings and tap Connect directly.",
+                    text = "Others open Join → Direct Hotspot, or connect in Wi-Fi Settings and tap Connect directly.",
                     style = MaterialTheme.typography.labelMedium,
                     color = HocoColors.TextMuted
                 )
@@ -831,7 +1023,7 @@ private fun CopyButton(
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp)
     ) {
@@ -857,8 +1049,9 @@ private fun CredentialRow(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(HocoColors.GlassFillSubtle)
+            .border(1.dp, HocoColors.GlassBorderSubtle, RoundedCornerShape(8.dp))
             .padding(horizontal = 12.dp, vertical = 9.dp)
     ) {
         Text(
@@ -891,12 +1084,12 @@ private fun PushToTalkPad(
 ) {
     val haptics = LocalHapticFeedback.current
     val haloSize by animateDpAsState(
-        targetValue = 196.dp + (activeLevel.coerceIn(0f, 1f) * 34f).dp,
+        targetValue = 188.dp + (activeLevel.coerceIn(0f, 1f) * 28f).dp,
         animationSpec = spring(stiffness = 380f),
         label = "pttHalo"
     )
     val buttonScale by animateFloatAsState(
-        targetValue = if (isLocalTalking) 0.94f else 1f,
+        targetValue = if (isLocalTalking) 0.96f else 1f,
         animationSpec = tween(durationMillis = 120),
         label = "pttScale"
     )
@@ -907,54 +1100,50 @@ private fun PushToTalkPad(
             enabled -> HocoColors.TextPrimary
             else -> HocoColors.TextMuted
         },
-        animationSpec = tween(durationMillis = 180),
+        animationSpec = tween(durationMillis = 160),
         label = "pttAccent"
+    )
+    val padFill by animateColorAsState(
+        targetValue = when {
+            isLocalTalking -> Color(0xFF133A2E)
+            isPeerTalking -> Color(0xFF13313F)
+            else -> HocoColors.GlassFillStrong
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "pttFill"
     )
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.size(236.dp)
+        modifier = Modifier.size(224.dp)
     ) {
         if (isLocalTalking || isPeerTalking) {
             Box(
                 modifier = Modifier
                     .size(haloSize)
-                    .clip(CircleShape)
+                    .clip(RoundedCornerShape(24.dp))
                     .background(accent.copy(alpha = 0.14f))
-                    .border(1.dp, accent.copy(alpha = 0.34f), CircleShape)
+                    .border(1.5.dp, accent.copy(alpha = 0.48f), RoundedCornerShape(24.dp))
             )
         }
 
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(192.dp)
+                .size(180.dp)
                 .scale(buttonScale)
-                .clip(CircleShape)
-                .background(
-                    Brush.verticalGradient(
-                        colors = when {
-                            isLocalTalking -> listOf(
-                                HocoColors.AccentEmerald.copy(alpha = 0.38f),
-                                HocoColors.AccentEmerald.copy(alpha = 0.22f)
-                            )
-                            isPeerTalking -> listOf(
-                                HocoColors.AccentMist.copy(alpha = 0.30f),
-                                HocoColors.AccentMist.copy(alpha = 0.16f)
-                            )
-                            else -> listOf(
-                                HocoColors.GlassFillStrong,
-                                HocoColors.GlassFill
-                            )
-                        }
-                    )
-                )
+                .clip(RoundedCornerShape(20.dp))
+                .background(padFill)
                 .border(
-                    width = 1.5.dp,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(accent.copy(alpha = if (enabled) 0.55f else 0.20f), HocoColors.GlassBorderSubtle)
-                    ),
-                    shape = CircleShape
+                    width = if (isLocalTalking || isPeerTalking) 2.dp else 1.5.dp,
+                    color = if (isLocalTalking || isPeerTalking) {
+                        accent.copy(alpha = 0.85f)
+                    } else if (enabled) {
+                        HocoColors.GlassBorder
+                    } else {
+                        HocoColors.GlassBorderSubtle
+                    },
+                    shape = RoundedCornerShape(20.dp)
                 )
                 .pointerInput(enabled) {
                     if (!enabled) return@pointerInput
@@ -980,9 +1169,9 @@ private fun PushToTalkPad(
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = when {
-                        isLocalTalking -> "Talking…"
+                        isLocalTalking -> "Talking"
                         isPeerTalking -> "Listening"
-                        enabled -> "Hold to talk"
+                        enabled -> "Hold to Talk"
                         else -> "Waiting"
                     },
                     style = MaterialTheme.typography.titleMedium.copy(

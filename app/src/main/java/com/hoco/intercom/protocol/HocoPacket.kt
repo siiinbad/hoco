@@ -15,7 +15,9 @@ enum class PacketType(val code: Byte) {
     CHAT(8),
     CHAT_ACK(9),
     ROSTER(10),
-    AUDIO_FEC(11);
+    AUDIO_FEC(11),
+    JOIN_PENDING(12),
+    JOIN_DECLINED(13);
 
     companion object {
         fun fromCode(code: Byte): PacketType? = entries.firstOrNull { it.code == code }
@@ -195,7 +197,7 @@ object HocoPacket {
         when (type) {
             PacketType.AUDIO -> if (plainLen != AUDIO_HEADER_SIZE + PCM_BYTES_PER_FRAME) return null
             PacketType.AUDIO_FEC -> if (plainLen != AUDIO_FEC_HEADER_SIZE + PCM_BYTES_PER_FRAME) return null
-            PacketType.HEARTBEAT -> if (plainLen != 0) return null
+            PacketType.HEARTBEAT, PacketType.JOIN_PENDING, PacketType.JOIN_DECLINED -> if (plainLen != 0) return null
             PacketType.CHAT_ACK -> if (plainLen != 8) return null
             PacketType.PTT_START, PacketType.PTT_STOP, PacketType.BYE -> if (plainLen != 4) return null
             else -> if (plainLen > MAX_PLAINTEXT_SIZE) return null

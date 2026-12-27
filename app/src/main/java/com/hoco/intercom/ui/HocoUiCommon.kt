@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -30,12 +31,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hoco.intercom.model.AudioRoute
 import com.hoco.intercom.model.ChatMessage
-import com.hoco.intercom.model.RoomNetworkMode
 import com.hoco.intercom.net.HotspotController
 import com.hoco.intercom.ui.components.HocoIcons
 import com.hoco.intercom.ui.components.MatteGlassPill
@@ -44,55 +47,103 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+internal data class SegmentedOption(
+    val label: String,
+    val icon: ImageVector? = null,
+    val badgeCount: Int = 0,
+    val accent: Color = HocoColors.AccentMist
+)
+
 @Composable
-internal fun ModeToggleRow(
-    mode: RoomNetworkMode,
-    onModeChange: (RoomNetworkMode) -> Unit
+internal fun SegmentedSwitch(
+    options: List<SegmentedOption>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Row(
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxWidth()
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(HocoColors.SegmentTrack)
+            .border(1.dp, HocoColors.GlassBorderSubtle, RoundedCornerShape(10.dp))
+            .padding(3.dp)
     ) {
-        ModePill(
-            label = "Same Wi-Fi",
-            selected = mode == RoomNetworkMode.SHARED_WIFI,
-            accent = HocoColors.AccentEmerald,
-            modifier = Modifier.weight(1f),
-            onClick = { onModeChange(RoomNetworkMode.SHARED_WIFI) }
-        )
-        ModePill(
-            label = "Private Hotspot",
-            selected = mode == RoomNetworkMode.PRIVATE_HOTSPOT,
-            accent = HocoColors.AccentMist,
-            modifier = Modifier.weight(1f),
-            onClick = { onModeChange(RoomNetworkMode.PRIVATE_HOTSPOT) }
-        )
+        options.forEachIndexed { index, option ->
+            val selected = index == selectedIndex
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (selected) option.accent.copy(alpha = 0.16f) else Color.Transparent)
+                    .then(
+                        if (selected) {
+                            Modifier.border(
+                                1.dp,
+                                option.accent.copy(alpha = 0.50f),
+                                RoundedCornerShape(7.dp)
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clickable { onSelect(index) }
+                    .padding(horizontal = 10.dp, vertical = 9.dp)
+            ) {
+                if (option.icon != null) {
+                    Icon(
+                        imageVector = option.icon,
+                        contentDescription = null,
+                        tint = if (selected) option.accent else HocoColors.TextMuted,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                Text(
+                    text = option.label,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                    ),
+                    color = if (selected) HocoColors.TextPrimary else HocoColors.TextSecondary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (option.badgeCount > 0) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(option.accent)
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = option.badgeCount.toString(),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = HocoColors.DarkInk
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
-internal fun ModePill(
-    label: String,
-    selected: Boolean,
-    accent: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    MatteGlassPill(
-        modifier = modifier.clickable(onClick = onClick),
-        fillColor = if (selected) accent.copy(alpha = 0.22f) else HocoColors.GlassFillSubtle,
-        borderTint = if (selected) accent.copy(alpha = 0.65f) else HocoColors.GlassBorder
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            color = if (selected) HocoColors.TextPrimary else HocoColors.TextSecondary,
-            textAlign = TextAlign.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 11.dp)
-        )
-    }
+internal fun SectionLabel(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text = text.uppercase(),
+        style = MaterialTheme.typography.labelSmall,
+        color = HocoColors.TextMuted,
+        modifier = modifier.padding(start = 2.dp)
+    )
 }
 
 @Composable
@@ -101,7 +152,7 @@ internal fun BackHeader(title: String, subtitle: String, onBack: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .padding(top = 6.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onBack)
             .padding(vertical = 6.dp, horizontal = 4.dp)
     ) {
@@ -118,13 +169,13 @@ internal fun BackHeader(title: String, subtitle: String, onBack: () -> Unit) {
             color = HocoColors.TextPrimary
         )
     }
-    Spacer(modifier = Modifier.height(18.dp))
+    Spacer(modifier = Modifier.height(14.dp))
     Text(
         text = title,
         style = MaterialTheme.typography.displaySmall,
         color = HocoColors.TextPrimary
     )
-    Spacer(modifier = Modifier.height(6.dp))
+    Spacer(modifier = Modifier.height(4.dp))
     Text(
         text = subtitle,
         style = MaterialTheme.typography.bodyMedium,
@@ -139,10 +190,14 @@ internal fun AudioRoutePill(
     modifier: Modifier = Modifier
 ) {
     val (label, icon, tint) = when (audioRoute) {
-        AudioRoute.WIRED_HEADSET -> Triple("Wired earphones", HocoIcons.Headphones, HocoColors.AccentEmerald)
+        AudioRoute.WIRED_HEADSET -> Triple(
+            if (compact) "Wired" else "Wired earphones",
+            HocoIcons.Headphones,
+            HocoColors.AccentEmerald
+        )
         AudioRoute.BLUETOOTH -> Triple("Bluetooth", HocoIcons.Bluetooth, HocoColors.AccentAmber)
         AudioRoute.SPEAKER_OR_EARPIECE -> Triple(
-            if (compact) "No earphones" else "Phone speaker",
+            if (compact) "Speaker" else "Phone speaker",
             HocoIcons.Speaker,
             HocoColors.TextSecondary
         )
@@ -168,7 +223,8 @@ internal fun AudioRoutePill(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 color = HocoColors.TextPrimary,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -200,7 +256,8 @@ internal fun NoiseFilterChip(
                 text = if (enabled) "Voice filter" else "Raw audio",
                 style = MaterialTheme.typography.labelMedium,
                 color = HocoColors.TextPrimary,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -222,11 +279,11 @@ internal fun MessageBubble(msg: ChatMessage) {
         Box(
             modifier = Modifier
                 .widthIn(max = 280.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(10.dp))
                 .background(
                     when {
-                        msg.deliveryFailed -> HocoColors.AccentCoral.copy(alpha = 0.18f)
-                        msg.isLocal -> HocoColors.AccentMist.copy(alpha = 0.22f)
+                        msg.deliveryFailed -> Color(0xFF2B181B)
+                        msg.isLocal -> Color(0xFF152733)
                         else -> HocoColors.GlassFillStrong
                     }
                 )
@@ -235,9 +292,9 @@ internal fun MessageBubble(msg: ChatMessage) {
                     color = when {
                         msg.deliveryFailed -> HocoColors.AccentCoral.copy(alpha = 0.55f)
                         msg.isLocal -> HocoColors.AccentMist.copy(alpha = 0.42f)
-                        else -> HocoColors.GlassBorderSubtle
+                        else -> HocoColors.GlassBorder
                     },
-                    shape = RoundedCornerShape(16.dp)
+                    shape = RoundedCornerShape(10.dp)
                 )
                 .padding(horizontal = 13.dp, vertical = 9.dp)
         ) {

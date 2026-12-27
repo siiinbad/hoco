@@ -1,5 +1,6 @@
 package com.hoco.intercom.net
 
+import com.hoco.intercom.model.PendingJoinRequest
 import com.hoco.intercom.model.RoomParticipant
 import com.hoco.intercom.protocol.HocoPacket
 import com.hoco.intercom.protocol.PacketType
@@ -732,7 +733,7 @@ class UdpIntercomTransportTest {
         val clientPort = freeUdpPort()
         val proxyPort = freeUdpPort()
 
-        val firstConnect = CountDownLatch(1)
+        val firstConnect = CountDownLatch(2)
         val hostLost = CountDownLatch(1)
         val clientLost = CountDownLatch(1)
         val secondHostConnect = CountDownLatch(1)
@@ -781,7 +782,8 @@ class UdpIntercomTransportTest {
             helloIntervalMs = 35, heartbeatIntervalMs = 50, disconnectTimeoutMs = 200,
             clockMs = { System.nanoTime() / 1_000_000L },
             onConnected = {
-                if (clientConnectCount.incrementAndGet() >= 2) secondClientConnect.countDown()
+                if (clientConnectCount.incrementAndGet() == 1) firstConnect.countDown()
+                else secondClientConnect.countDown()
             },
             onConnectionLost = { clientLost.countDown() },
             onPeerLeft = {}, onPeerTalkingChanged = { _, _ -> },
@@ -858,6 +860,408 @@ class UdpIntercomTransportTest {
                 assertEquals(4242L, failedMsgId.get())
             } finally {
                 client.stop()
+            }
+        }
+    }
+
+    @Test
+    fun privateRoomBlocksUnapprovedMediaAndAdmitsOnHostApproval() {
+        val hostPort = freeUdpPort()
+        val clientPort = freeUdpPort()
+
+        val pendingSeen = CountDownLatch(1)
+        val pendingCleared = CountDownLatch(1)
+        val pendingRef = AtomicReference<PendingJoinRequest?>(null)
+        val clientAwaiting = CountDownLatch(1)
+        val hostConnected = CountDownLatch(1)
+        val clientConnected = CountDownLatch(1)
+        val unapprovedAudioCount = AtomicInteger(0)
+        val hostAudioAfterApprove = CountDownLatch(1)
+        val hostChatAfterApprove = CountDownLatch(1)
+        val unapprovedChatCount = AtomicInteger(0)
+        val approvedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val host = UdpIntercomTransport(
+            isHost = true, network = null, initialPeerAddress = null,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 1, localDisplayName = "Host", roomName = "PrivateRoom",
+            pbkdf2Iterations = 1_000,
+            localPort = hostPort, remotePort = clientPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_000,
+            requireJoinApproval = true,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = { hostConnected.countDown() },
+            onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> },
+            onAudioPacket = { _, _, _, _, _ ->
+                if (approvedFlag.get()) hostAudioAfterApprove.countDown() else unapprovedAudioCount.incrementAndGet()
+            },
+            onChatMessage = { _, _, _, _ ->
+                if (approvedFlag.get()) hostChatAfterApprove.countDown() else unapprovedChatCount.incrementAndGet()
+            },
+            onFatalError = {},
+            onPendingJoinRequestsChanged = { list ->
+                val first = list.firstOrNull()
+                if (first != null) {
+                    pendingRef.set(first)
+                    pendingSeen.countDown()
+                } else if (pendingRef.get() != null) {
+                    pendingCleared.countDown()
+                }
+            }
+        )
+
+        val client = UdpIntercomTransport(
+            isHost = false, network = null, initialPeerAddress = loopback,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 77, localDisplayName = "Maya",
+            pbkdf2Iterations = 1_000,
+            localPort = clientPort, remotePort = hostPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_000,
+            approvalTimeoutMs = 5_000,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = { clientConnected.countDown() },
+            onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> },
+            onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {},
+            onAwaitingApproval = { clientAwaiting.countDown() }
+        )
+
+        try {
+            host.start()
+            client.start()
+
+            assertTrue("Host should see pending join request", waitFor(pendingSeen))
+            assertTrue("Client should enter awaiting approval", waitFor(clientAwaiting))
+            assertEquals("Maya", pendingRef.get()?.displayName)
+            assertEquals(1L, hostConnected.count)
+            assertEquals(1L, clientConnected.count)
+
+            // Attempt injecting audio & chat directly while unapproved using the room key.
+            val rawCipher = SessionCipher(HocoCrypto.deriveRoomKey(roomSecret, roomSalt, iterations = 1_000))
+            val scratch = ByteArray(HocoPacket.MAX_PLAINTEXT_SIZE)
+            val pktBuf = ByteArray(HocoPacket.MAX_PACKET_SIZE)
+            val pcm = ByteArray(HocoPacket.PCM_BYTES_PER_FRAME) { 7 }
+            val injectedSalt = HocoCrypto.generateSessionSalt()
+            DatagramSocket(0, loopback).use { rogue ->
+                val aLen = HocoPacket.encodeAudioPayload(77, 1, pcm, 0, pcm.size, scratch)
+                val encA = HocoPacket.encodeEncrypted(
+                    rawCipher, PacketType.AUDIO, HocoPacket.DIRECTION_CLIENT_TO_HOST,
+                    injectedSalt, 1L, senderId = 77, payload = scratch, payloadLength = aLen, outBuffer = pktBuf
+                )
+                rogue.send(DatagramPacket(pktBuf, encA, loopback, hostPort))
+
+                val cLen = HocoPacket.encodeChatPayload(999L, 77, "Maya", "sneaky", scratch)
+                val encC = HocoPacket.encodeEncrypted(
+                    rawCipher, PacketType.CHAT, HocoPacket.DIRECTION_CLIENT_TO_HOST,
+                    injectedSalt, 2L, senderId = 77, payload = scratch, payloadLength = cLen, outBuffer = pktBuf
+                )
+                rogue.send(DatagramPacket(pktBuf, encC, loopback, hostPort))
+            }
+            Thread.sleep(150)
+            assertEquals("Unapproved audio must be dropped", 0, unapprovedAudioCount.get())
+            assertEquals("Unapproved chat must be dropped", 0, unapprovedChatCount.get())
+
+            // Approve client and verify audio + chat flow normally.
+            approvedFlag.set(true)
+            host.approveJoinRequest(pendingRef.get()!!.endpointKey)
+            assertTrue("Pending list should clear after approval", waitFor(pendingCleared))
+            assertTrue("Host should connect after approval", waitFor(hostConnected))
+            assertTrue("Client should connect after approval", waitFor(clientConnected))
+
+            client.sendAudioFrame(pcm)
+            client.sendChatMessage(1001L, "hi host")
+            assertTrue("Approved audio should arrive", waitFor(hostAudioAfterApprove))
+            assertTrue("Approved chat should arrive", waitFor(hostChatAfterApprove))
+        } finally {
+            client.stop()
+            host.stop()
+        }
+    }
+
+    @Test
+    fun privateRoomDeclineNotifiesClientAndClearsPendingList() {
+        val hostPort = freeUdpPort()
+        val clientPort = freeUdpPort()
+
+        val pendingSeen = CountDownLatch(1)
+        val pendingCleared = CountDownLatch(1)
+        val pendingRef = AtomicReference<PendingJoinRequest?>(null)
+        val clientAwaiting = CountDownLatch(1)
+        val clientDeclined = CountDownLatch(1)
+        val clientConnected = CountDownLatch(1)
+
+        val host = UdpIntercomTransport(
+            isHost = true, network = null, initialPeerAddress = null,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 1, localDisplayName = "Host", roomName = "PrivateRoom",
+            pbkdf2Iterations = 1_000,
+            localPort = hostPort, remotePort = clientPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_000,
+            requireJoinApproval = true,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = {}, onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> }, onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {},
+            onPendingJoinRequestsChanged = { list ->
+                val first = list.firstOrNull()
+                if (first != null) {
+                    pendingRef.set(first)
+                    pendingSeen.countDown()
+                } else if (pendingRef.get() != null) {
+                    pendingCleared.countDown()
+                }
+            }
+        )
+
+        val client = UdpIntercomTransport(
+            isHost = false, network = null, initialPeerAddress = loopback,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 88, localDisplayName = "Stranger",
+            pbkdf2Iterations = 1_000,
+            localPort = clientPort, remotePort = hostPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_000,
+            approvalTimeoutMs = 5_000,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = { clientConnected.countDown() },
+            onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> }, onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {},
+            onAwaitingApproval = { clientAwaiting.countDown() },
+            onJoinDeclined = { clientDeclined.countDown() }
+        )
+
+        try {
+            host.start()
+            client.start()
+
+            assertTrue("Host should see pending request", waitFor(pendingSeen))
+            assertTrue("Client should await approval", waitFor(clientAwaiting))
+
+            host.declineJoinRequest(pendingRef.get()!!.endpointKey)
+            assertTrue("Pending list should clear after decline", waitFor(pendingCleared))
+            assertTrue("Client should receive decline", waitFor(clientDeclined))
+            assertEquals("Declined client must not connect", 1L, clientConnected.count)
+        } finally {
+            client.stop()
+            host.stop()
+        }
+    }
+
+    @Test
+    fun hostStopNotifiesPendingJoinerImmediately() {
+        val hostPort = freeUdpPort()
+        val clientPort = freeUdpPort()
+
+        val pendingSeen = CountDownLatch(1)
+        val clientAwaiting = CountDownLatch(1)
+        val clientLeft = CountDownLatch(1)
+
+        val host = UdpIntercomTransport(
+            isHost = true, network = null, initialPeerAddress = null,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 1, localDisplayName = "Host", roomName = "PrivateRoom",
+            pbkdf2Iterations = 1_000,
+            localPort = hostPort, remotePort = clientPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_500,
+            requireJoinApproval = true,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = {}, onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> }, onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {},
+            onPendingJoinRequestsChanged = { list ->
+                if (list.isNotEmpty()) pendingSeen.countDown()
+            }
+        )
+
+        val client = UdpIntercomTransport(
+            isHost = false, network = null, initialPeerAddress = loopback,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 91, localDisplayName = "WaitingUser",
+            pbkdf2Iterations = 1_000,
+            localPort = clientPort, remotePort = hostPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_500,
+            approvalTimeoutMs = 10_000,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = {}, onConnectionLost = {},
+            onPeerLeft = { clientLeft.countDown() },
+            onPeerTalkingChanged = { _, _ -> }, onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {},
+            onAwaitingApproval = { clientAwaiting.countDown() }
+        )
+
+        try {
+            host.start()
+            client.start()
+            assertTrue("Host should see pending request", waitFor(pendingSeen))
+            assertTrue("Client should await approval", waitFor(clientAwaiting))
+
+            host.stop()
+            assertTrue("Pending joiner should be notified immediately on host stop", waitFor(clientLeft, 1_500))
+        } finally {
+            client.stop()
+            host.stop()
+        }
+    }
+
+    @Test
+    fun approvalTimeoutFiresDedicatedCallbackNotHandshakeTimeout() {
+        val hostPort = freeUdpPort()
+        val clientPort = freeUdpPort()
+
+        val clientAwaiting = CountDownLatch(1)
+        val approvalTimeout = CountDownLatch(1)
+        val handshakeTimeout = CountDownLatch(1)
+
+        val host = UdpIntercomTransport(
+            isHost = true, network = null, initialPeerAddress = null,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 1, localDisplayName = "Host", roomName = "PrivateRoom",
+            pbkdf2Iterations = 1_000,
+            localPort = hostPort, remotePort = clientPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_500,
+            requireJoinApproval = true,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = {}, onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> }, onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {}
+        )
+
+        val client = UdpIntercomTransport(
+            isHost = false, network = null, initialPeerAddress = loopback,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 92, localDisplayName = "PatientUser",
+            pbkdf2Iterations = 1_000,
+            localPort = clientPort, remotePort = hostPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_500,
+            handshakeTimeoutMs = 3_000,
+            approvalTimeoutMs = 250,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = {}, onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> }, onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {},
+            onAwaitingApproval = { clientAwaiting.countDown() },
+            onApprovalTimeout = { approvalTimeout.countDown() },
+            onHandshakeTimeout = { handshakeTimeout.countDown() }
+        )
+
+        try {
+            host.start()
+            client.start()
+            assertTrue("Client should enter awaiting approval", waitFor(clientAwaiting))
+            assertTrue("onApprovalTimeout should fire", waitFor(approvalTimeout, 2_000))
+            assertEquals("onHandshakeTimeout must not fire for approval timeout", 1L, handshakeTimeout.count)
+        } finally {
+            client.stop()
+            host.stop()
+        }
+    }
+
+    @Test
+    fun declinedPeerRetryDuringGracePeriodGetsDeclinedAgain() {
+        val hostPort = freeUdpPort()
+        val clientPort = freeUdpPort()
+
+        val pendingSeen = CountDownLatch(1)
+        val pendingRef = AtomicReference<PendingJoinRequest?>(null)
+        val pendingCountAfterDecline = AtomicInteger(0)
+        val declinedAt = AtomicInteger(0)
+
+        val host = UdpIntercomTransport(
+            isHost = true, network = null, initialPeerAddress = null,
+            roomSecret = roomSecret, roomSalt = roomSalt,
+            localPeerId = 1, localDisplayName = "Host", roomName = "PrivateRoom",
+            pbkdf2Iterations = 1_000,
+            localPort = hostPort, remotePort = clientPort,
+            helloIntervalMs = 40, heartbeatIntervalMs = 60, disconnectTimeoutMs = 1_500,
+            requireJoinApproval = true,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            onConnected = {}, onConnectionLost = {}, onPeerLeft = {},
+            onPeerTalkingChanged = { _, _ -> }, onAudioPacket = { _, _, _, _, _ -> },
+            onFatalError = {},
+            onPendingJoinRequestsChanged = { list ->
+                if (declinedAt.get() == 1 && list.isNotEmpty()) {
+                    pendingCountAfterDecline.incrementAndGet()
+                }
+                val first = list.firstOrNull()
+                if (first != null && declinedAt.get() == 0) {
+                    pendingRef.set(first)
+                    pendingSeen.countDown()
+                }
+            }
+        )
+
+        val cipher = SessionCipher(HocoCrypto.deriveRoomKey(roomSecret, roomSalt, iterations = 1_000))
+        val scratch = ByteArray(HocoPacket.MAX_PLAINTEXT_SIZE)
+        val pktBuf = ByteArray(HocoPacket.MAX_PACKET_SIZE)
+        val peerSalt = HocoCrypto.generateSessionSalt()
+        val window = com.hoco.intercom.security.ReplayWindow()
+
+        DatagramSocket(clientPort, loopback).use { rawClient ->
+            rawClient.soTimeout = 1_500
+            try {
+                host.start()
+                val helloLen = HocoPacket.encodeHelloPayload("RetryUser", scratch)
+                var enc = HocoPacket.encodeEncrypted(
+                    cipher, PacketType.HELLO, HocoPacket.DIRECTION_CLIENT_TO_HOST,
+                    peerSalt, 1L, senderId = 99, payload = scratch, payloadLength = helloLen, outBuffer = pktBuf
+                )
+                // Retry HELLO while host's async start() derives the key and binds the UDP socket.
+                var seq = 1L
+                val deadline = System.currentTimeMillis() + 2_500L
+                while (!pendingSeen.await(40, TimeUnit.MILLISECONDS) && System.currentTimeMillis() < deadline) {
+                    rawClient.send(DatagramPacket(pktBuf, enc, loopback, hostPort))
+                    seq++
+                    enc = HocoPacket.encodeEncrypted(
+                        cipher, PacketType.HELLO, HocoPacket.DIRECTION_CLIENT_TO_HOST,
+                        peerSalt, seq, senderId = 99, payload = scratch, payloadLength = helloLen, outBuffer = pktBuf
+                    )
+                }
+                assertTrue("Host should see pending request", pendingSeen.count == 0L)
+
+                // Read JOIN_PENDING first (drain any extra pending replies from startup retries).
+                val rx = DatagramPacket(ByteArray(HocoPacket.MAX_PACKET_SIZE), HocoPacket.MAX_PACKET_SIZE)
+                rawClient.receive(rx)
+
+                declinedAt.set(1)
+                host.declineJoinRequest(pendingRef.get()!!.endpointKey)
+
+                // Drain JOIN_PENDING leftovers and the 2 JOIN_DECLINED burst packets.
+                val plain = ByteArray(HocoPacket.MAX_PLAINTEXT_SIZE)
+                var gotDeclinedBurst = 0
+                rawClient.soTimeout = 400
+                repeat(8) {
+                    try {
+                        rawClient.receive(rx)
+                        val dec = HocoPacket.decodeAndDecrypt(
+                            cipher, HocoPacket.DIRECTION_HOST_TO_CLIENT, null, { false },
+                            window, rx.data, rx.length, plain
+                        )
+                        if (dec?.type == PacketType.JOIN_DECLINED) gotDeclinedBurst++
+                    } catch (_: java.net.SocketTimeoutException) {
+                    }
+                }
+                assertTrue("Host should send JOIN_DECLINED burst", gotDeclinedBurst >= 1)
+
+                // Now send a retry HELLO with the same salt & higher counter (simulates lost burst).
+                seq++
+                enc = HocoPacket.encodeEncrypted(
+                    cipher, PacketType.HELLO, HocoPacket.DIRECTION_CLIENT_TO_HOST,
+                    peerSalt, seq, senderId = 99, payload = scratch, payloadLength = helloLen, outBuffer = pktBuf
+                )
+                rawClient.send(DatagramPacket(pktBuf, enc, loopback, hostPort))
+
+                rawClient.soTimeout = 1_500
+                rawClient.receive(rx)
+                val retryReply = HocoPacket.decodeAndDecrypt(
+                    cipher, HocoPacket.DIRECTION_HOST_TO_CLIENT, null, { false },
+                    window, rx.data, rx.length, plain
+                )
+                assertEquals("Host must re-send JOIN_DECLINED on retry", PacketType.JOIN_DECLINED, retryReply?.type)
+                assertEquals("Retry must not re-add peer to pending list", 0, pendingCountAfterDecline.get())
+            } finally {
+                host.stop()
             }
         }
     }
